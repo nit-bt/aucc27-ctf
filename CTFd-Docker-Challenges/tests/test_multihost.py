@@ -472,8 +472,8 @@ def run_removal():
         c = Challenges.query.filter_by(id=web).first(); c.docker_image = good; db.session.commit()
         requests.get(A + "/_fail", params={"kind": "other", "n": 1})
         r = go(web)
-        check(r.status_code == 500 and "press Start" in r.get_data(as_text=True) and mine() == [], "revert when the start fails: says what to do")
-        check(go(web).status_code == 200, "and Start works right away")
+        check(r.status_code == 500 and "still running" in r.get_data(as_text=True) and mine() == [web], "revert when the start fails: the old instance keeps running")
+        check(go(web).status_code == 200 and mine() == [web] and len(fake(2401)["containers"]) == 1, "revert that works: exactly one left")
 
         # lock: a request that took too long must not release the lock of the next one
         lock = "docker_owner_lock_user_%s" % Users.query.filter_by(name="kim").first().id
@@ -498,6 +498,95 @@ def run_removal():
         app.db.create_all = clash
         dc.create_tables(app); app.db.create_all = create
         check(len(calls) == 3, "table already exists on the first start: tries again instead of stopping CTFd")
+    destroy_ctfd(app)
+
+
+def run_tracking():
+    print("\n== NO CONTAINER IS EVER FORGOTTEN (second review) ==")
+    import threading
+    app = create_ctfd(enable_plugins=True)
+    with app.app_context():
+        admin, (web, crypto) = setup_hosts_and_chals(app, limit=2)
+        from CTFd.cache import cache
+        from CTFd.plugins import docker_challenges as dc
+        T = dc.DockerChallengeTracker
+        for i in (1, 2):
+            dc.get_host(i).cooldown_sec = 0
+        db.session.commit()
+        gen_user(app.db, name="lea", email="lea@x.com")
+        lea = login_as_user(app, name="lea")
+        A = "http://127.0.0.1:2401"
+        go = lambda i, **k: lea.post("/api/v1/container", json=dict(id=i, **k))
+        mine = lambda: [d["challenge_id"] for d in lea.get("/api/v1/docker_status").get_json()["data"]]
+        on_a = lambda: fake(2401)["containers"]
+        def sweep(force=False):
+            cache.delete("docker_sweep_lock")
+            n = dc.sweep_stale(force=force); db.session.commit()
+            return n
+        def due():
+            T.query.update({"retry_at": 1}); db.session.commit()
+
+        # bug 1: Docker does the work, but the answer comes too late
+        times = dc.API_TIMEOUT, getattr(dc, "START_TIMEOUT", None)
+        real_request = dc.do_request
+        dc.do_request = lambda d, p, method="GET", data=None, headers=None, timeout=10: real_request(
+            d, p, method, data, headers, 1 if method == "POST" else timeout)
+        for call in ("start", "create"):
+            requests.get(A + "/_slow", params={"call": call, "s": 2})
+            r = go(web)
+            rows = T.query.all()
+            check(r.status_code == 500 and mine() == [] and len(on_a()) == 1, "%s answers too late: error for the player, container exists" % call)
+            check(len(rows) == 1 and rows[0].removing == 1, "  but it is tracked, waiting for removal")
+            check(sweep() == 0 and len(on_a()) == 1, "  not removed at once: Docker may still be busy with it")
+            time.sleep(1.3)
+            check(go(web).status_code == 200 and mine() == [web] and len(on_a()) == 2, "  the player can start again right away")
+            due(); sweep()
+            check(len(on_a()) == 1 and mine() == [web] and T.query.count() == 1, "  the sweep removes the lost one, not the new one")
+            go(web, stop=True)
+        dc.do_request = real_request
+
+        # CTFd was stopped in the middle of a start
+        T.query.delete(); db.session.add(T(user_id="1", challenge_id=web, challenge="x", host_id=1, instance_id="gone_x", timestamp=1, removing=2)); db.session.commit()
+        check(sweep() == 1 and T.query.count() == 0, "a start that never finished is cleaned up")
+
+        # Nuke All while an instance is starting
+        requests.get(A + "/_slow", params={"call": "start", "s": 1.5})
+        out = []
+        th = threading.Thread(target=lambda: out.append(go(web))); th.start(); time.sleep(0.9)
+        with app.app_context():
+            dc.nuke_all()
+        th.join(); db.session.commit()
+        check(out[0].status_code == 500 and on_a() == [] and T.query.count() == 0, "Nuke All during a start: nothing is left behind")
+
+        # bug 2: host deleted while a container on it can't be removed
+        go(web)
+        c = Challenges.query.filter_by(id=web).first(); c.docker_host_id = 2; db.session.commit()
+        post = lambda a: admin.post("/admin/docker_config?id=1", data={"nonce": nonce(admin), "action": a})
+        requests.get(A + "/_nodelete", params={"n": 1})
+        r = post("delete"); db.session.commit()
+        check("Host not deleted" in r.get_data(as_text=True) and "Delete anyway" in r.get_data(as_text=True), "host with a container that can't be removed: not deleted, admin is told")
+        check(dc.get_host(1) is not None and T.query.count() == 1, "  host and row are still there")
+        check(dc.get_host(1) is not None and post("delete").status_code == 302 and on_a() == [] and dc.get_host(1) is None and T.query.count() == 0, "  Docker works again: container, row and host are gone")
+        t = T(user_id="1", challenge_id=web, challenge="x", host_id=99, instance_id="abc", timestamp=1); db.session.add(t); db.session.commit()
+        check(dc.remove_many([t], 3) == (0, 1) and T.query.count() == 1, "host missing: reported as failed, not as removed")
+        check("deleted host" in admin.get("/admin/docker_status").get_data(as_text=True), "  the admin sees it")
+        check(admin.post("/api/v1/nuke", json={"container": "abc"}).get_json() is True and T.query.count() == 0, "  and can drop it")
+
+        # bug 3: 50 containers that can't be removed must not block number 51
+        for i in range(51):
+            db.session.add(T(user_id="1", challenge_id=web, challenge="x", host_id=2, instance_id="c%02d" % i, timestamp=1, expires=10 + i, removing=0))
+        db.session.commit()
+        asked, real_delete = [], dc.delete_container
+        dc.delete_container = lambda host, i, timeout=10: asked.append(i) or i == "c50"
+        sweep(); check(len(asked) == 50 and T.query.count() == 51, "50 removals fail in the first sweep")
+        asked.clear(); sweep()
+        check("c50" in asked and T.query.filter_by(instance_id="c50").count() == 0, "the second sweep gets to number 51")
+        asked.clear(); sweep(); check(asked == [], "the failed ones wait before the next try")
+        due(); asked.clear(); sweep()
+        t = T.query.first()
+        check(len(asked) == 50 and getattr(t, "tries", 0) == 2 and t.retry_at > time.time() + 90, "then they are tried again, and wait longer")
+        dc.delete_container = real_delete
+        due(); sweep(); check(T.query.count() == 0, "Docker works again: all are cleaned up")
     destroy_ctfd(app)
 
 
@@ -784,6 +873,8 @@ def run_time_settings():
             conn.execute(text("DROP INDEX IF EXISTS ix_docker_host_tracker_expires"))
             conn.execute(text("ALTER TABLE docker_host_tracker DROP COLUMN expires"))
             conn.execute(text("ALTER TABLE docker_host_tracker DROP COLUMN removing"))
+            conn.execute(text("ALTER TABLE docker_host_tracker DROP COLUMN tries"))
+            conn.execute(text("ALTER TABLE docker_host_tracker DROP COLUMN retry_at"))
             for c in ("lifetime_min", "revert_min", "cooldown_sec"):
                 conn.execute(text("ALTER TABLE docker_hosts DROP COLUMN %s" % c))
             conn.execute(text("INSERT INTO docker_host_tracker (user_id, docker_image, timestamp, revert_time, instance_id, ports, host, host_id, challenge_id, challenge) "
@@ -795,7 +886,7 @@ def run_time_settings():
         insp = inspect(db.engine)
         hcols = {c["name"] for c in insp.get_columns("docker_hosts")}
         tcols = {c["name"] for c in insp.get_columns("docker_host_tracker")}
-        check({"lifetime_min", "revert_min", "cooldown_sec"} <= hcols and {"expires", "removing"} <= tcols, "migration adds the missing columns")
+        check({"lifetime_min", "revert_min", "cooldown_sec"} <= hcols and {"expires", "removing", "tries", "retry_at"} <= tcols, "migration adds the missing columns")
         with db.engine.connect() as conn:
             row = conn.execute(text("SELECT expires FROM docker_host_tracker WHERE instance_id='legacy'")).fetchone()
             hv = conn.execute(text("SELECT lifetime_min, revert_min, cooldown_sec FROM docker_hosts WHERE id=1")).fetchone()
@@ -855,6 +946,7 @@ if __name__ == "__main__":
     run_teams_mode()
     run_limit()
     run_removal()
+    run_tracking()
     run_robustness()
     run_dead_instances()
     run_time_settings()

@@ -429,13 +429,14 @@ class Test:
             who = "teams/%d" % t["id"] if self.mode == "teams" else "users/%d" % t["captain"]["id"]
             for wait in (2, 5, 10, 20, 30, 0):       # no answer is not a lost flag: ask again
                 s, r = self.admin.json("GET", "/api/v1/%s/solves" % who)
-                if s == 200:
-                    break
+                rows = r.get("data") if s == 200 and isinstance(r, dict) and r.get("success") else None
+                if isinstance(rows, list) and all(isinstance(x, dict) and "challenge_id" in x for x in rows):
+                    break                            # anything else is no answer, even with status 200
                 time.sleep(wait)
             else:
                 self.unchecked += len(t["solved"])
                 continue
-            saved = {x["challenge_id"] for x in r.get("data") or []}
+            saved = {x["challenge_id"] for x in rows}
             want += len(t["solved"])
             have += len(t["solved"] & saved)
         return want, have
@@ -998,7 +999,6 @@ def cmd_report(a):
         reasons.append("; ".join(why + gaps[lab]) or "all within limits")
 
     day = time.strftime("%d %b %Y", time.localtime(run["started"]))
-    good = [p["players"] for p, v in zip(run["phases"], verdicts) if v == 0]
     first_bad = next(((p["players"], r) for p, v, r in zip(run["phases"], verdicts, reasons) if v), None)
     L = ["# Stress test · %s" % day, ""]
     contiguous = 0
@@ -1006,20 +1006,33 @@ def cmd_report(a):
         if v:
             break
         contiguous = p["players"]
+    # One verdict for the whole run. A problem that was measured counts more than something that was not measured.
+    worst, last = max(verdicts), run["phases"][-1]["players"]
+    unknown = [unsure] if unsure else []
+    if UNPROVEN in icons or any(gaps.values()):
+        unknown.append("some server measurements are missing")
+    speed = "At %d players: %s." % first_bad if first_bad else ""
+    if contiguous and first_bad:
+        speed = "No limit crossed up to **%d players**. " % contiguous + speed
     if lost:
-        L += ["**Result: CRITICAL.** %d of %d accepted flags are **not in the database**. Find out why before anything else." % (lost, accepted), "",
-              "Speed and load only:", ""]
-    elif unsure:
-        L += ["> ⚠️ **Not proven:** %s." % unsure, ""]
-    if UNPROVEN in icons and not any(verdicts):
-        L.append("**Result:** no limit was crossed in what was measured, but measurements are **missing**. This does not prove the server is healthy.")
-    elif len(good) == len(run["phases"]):
-        L.append("**Result:** healthy at every step, up to **%d players** at the same time." % run["phases"][-1]["players"])
-    elif contiguous:
-        L.append("**Result:** %s up to **%d players**. At %d: %s." % (
-            "no limit crossed (but measurements are missing)" if UNPROVEN in icons else "healthy", contiguous, first_bad[0], first_bad[1]))
+        L.append("**Overall: 🔴 CRITICAL.** %d of %d accepted flags are **not in the database**. Find out why before anything else." % (lost, accepted))
+        speed = speed or "Speed and load crossed no limit up to %d players." % last
+    elif worst == 2:
+        L.append("**Overall: 🔴 SCALE.**")
+        n, why = next((p["players"], r) for p, v, r in zip(run["phases"], verdicts, reasons) if v == 2)
+        if n != first_bad[0]:
+            speed += " Too much at **%d players**: %s." % (n, why)
+    elif unknown:
+        L.append("**Overall: ⚪ NOT PROVEN.** This run does not show that the server is healthy.")
+        speed = speed or "What was measured crossed no limit up to %d players." % last
+    elif worst == 1:
+        L.append("**Overall: 🟡 TIGHT.**")
     else:
-        L.append("**Result:** already over a limit at %d players: %s." % first_bad)
+        L.append("**Overall: 🟢 HEALTHY** at every step, up to **%d players** at the same time." % last)
+    if speed:
+        L[-1] += " " + speed
+    if unknown:
+        L += ["", "Not known: %s." % "; ".join(unknown)]
     if missing or not servers:
         L += ["", "> ⚠️ **Incomplete:** no server data for: %s. Those verdicts only cover what players saw." % (", ".join(missing) or "any server")]
 

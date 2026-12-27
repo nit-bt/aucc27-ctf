@@ -102,6 +102,9 @@
                 <button type="submit" name="action" value="save" class="btn btn-primary">Save</button>
                 {% if config %}
                 <button type="submit" name="action" value="delete" class="btn btn-danger float-right float-end" formnovalidate onclick="return confirm('Delete host {{ config.name }}? Running containers on it will be killed.')">Delete host</button>
+                {% if stuck %}
+                <button type="submit" name="action" value="delete_anyway" class="btn btn-outline-danger float-right float-end mr-2 me-2" formnovalidate onclick="return confirm('{{ stuck }} container(s) may keep running on that server, and CTFd will forget them. Delete anyway?')">Delete anyway</button>
+                {% endif %}
                 {% endif %}
             </form>
         </div>

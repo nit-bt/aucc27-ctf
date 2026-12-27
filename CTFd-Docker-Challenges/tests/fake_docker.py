@@ -8,6 +8,7 @@ IMAGES = {"ctf/web1:latest": ["80/tcp"], "ctf/crypto1:latest": ["1337/tcp"], "ot
 CONTAINERS = {}  # id -> dict
 LISTENERS = {}
 FAIL_NEXT = []
+SLOW = {"create": 0, "start": 0}  # the next call answers this many seconds late, but still does its work
 NO_DELETE = [0]  # next N deletes answer 500, the container stays
 BREAK_LIST = [0]  # next N container listings answer 500  # messages for the next N /start calls
 STARTS = []
@@ -50,10 +51,14 @@ def create():
     cid = uuid.uuid4().hex * 2
     CONTAINERS[cid] = {"Id": cid, "name": n, **body, "running": False}
     LOG.append(("create", n, body))
+    _t.sleep(SLOW["create"]); SLOW["create"] = 0
     return jsonify({"Id": cid}), 201
 
 @app.route("/containers/<cid>/start", methods=["POST"])
 def start(cid):
+    cid = next((i for i, c in CONTAINERS.items() if cid in (i, c["name"])), cid)
+    if cid not in CONTAINERS:
+        return jsonify({"message": "No such container"}), 404
     _t.sleep(0.3)  # pretend container start takes a moment
     STARTS.append(list(CONTAINERS[cid]["HostConfig"]["PortBindings"].values())[0][0]["HostPort"])
     if FAIL_NEXT:
@@ -68,6 +73,8 @@ def start(cid):
             return jsonify({"message": "port is already allocated"}), 500
         srv.listen(); LISTENERS[cid] = srv
         threading.Thread(target=_serve, args=(srv,), daemon=True).start()
+    late, SLOW["start"] = SLOW["start"], 0
+    _t.sleep(late)
     return "", 204
 
 @app.route("/containers/<ref>", methods=["DELETE"])
@@ -108,6 +115,11 @@ def inspect(cid):
 @app.route("/_break")
 def brk():
     BREAK_LIST[0] = int(request.args["n"])
+    return "ok"
+
+@app.route("/_slow")
+def slow():
+    SLOW[request.args["call"]] = float(request.args["s"])
     return "ok"
 
 @app.route("/_nodelete")
