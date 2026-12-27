@@ -1,0 +1,18 @@
+# secrets, never commit
+*.pem
+*.key
+*.crt
+*.csr
+.env
+.ctfd_secret_key
+certs/
+docker-client-certs/
+backups/
+*.tar.gz
+*.sql
+# test results: they show how much load the servers can take, keep them out of a public repo
+results/
+*.csv
+run.json
+report.md
+__pycache__/
