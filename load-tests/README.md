@@ -1,7 +1,6 @@
 # Load tests
 
 Only on a test site, **never during an event**, and only against servers you run yourself. Python 3, no extra packages.
-Results show how much the servers can take: don't publish them before the event.
 
 ## Website: `stress.py`
 
