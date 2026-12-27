@@ -17,7 +17,8 @@ run and cleanup need an admin token:  export CTFD_TOKEN=ctfd_xxx
 (load-test.py is the short version: everyone presses Start once, no sustained play.)
 
 What one fake player does, every 3-10 s: browse challenges, open one, submit a flag, look at the
-scoreboard, use the instance. Works in Teams mode (1 instance per team) and Users mode (1 per player).
+scoreboard. With --chal every player also runs their own Docker instances (3 each), uses them, and
+now and then closes one and opens another. Works in Teams mode and Users mode.
 Everything it creates is called stress-*, and is deleted at the end. NEVER run it during an event.
 """
 import argparse
@@ -56,6 +57,8 @@ LIMITS = {
     "refused": (1, 5),       # % of flag submissions refused by a rate limit (429), without the --bruteforce spammers
     "download": (1, 1),      # % of file downloads that failed
     "start95": (10, 20),     # s, pressing Start
+    "startfail": (1, 5),     # % of Starts that did not work
+    "dead": (1, 5),          # % of instances that stopped by themselves or can't be reached at the end of the phase
 }
 UNIT = {k: " s" if k in ("p95", "p99", "start95") else "%" for k in LIMITS}
 LABEL = ["OK", "TIGHT", "SCALE"]
@@ -324,6 +327,7 @@ class Test:
         self.password = secrets.token_urlsafe(12)
         self.std, self.real, self.docker, self.file = [], [], [], None
         self.errors = {}
+        self.per_player = 0           # Docker instances each player keeps open
         self.unchecked = 0            # accepted flags we could not look up at the end
         self.offset, self.written = 0.0, 0     # server clock minus this clock; samples already in requests.csv
 
@@ -381,7 +385,7 @@ class Test:
                 die("cannot create %s: %s %s (old run? use: stress.py cleanup)" % (name, s, r))
             uid = r["data"]["id"]
             if (i - 1) % size == 0:
-                team = {"captain": None, "solved": set(), "addr": None, "chal": None, "id": None}
+                team = {"captain": None, "solved": set(), "id": None}
                 if self.mode == "teams":
                     s, r = self.admin.json("POST", "/api/v1/teams", {
                         "name": "%steam-%02d" % (PREFIX, len(self.teams) + 1), "hidden": not self.a.visible,
@@ -395,7 +399,8 @@ class Test:
                 s, r = self.admin.json("POST", "/api/v1/teams/%d/members" % team["id"], {"user_id": uid})
                 if s != 200:
                     die("cannot add %s to its team: %s %s" % (name, s, r))
-            p = {"name": name, "id": uid, "team": team, "client": Client(self.a), "live": False}
+            p = {"name": name, "id": uid, "team": team, "client": Client(self.a), "live": False,
+                 "inst": {}, "swap_at": None, "refill_at": None}      # inst: challenge id -> [host, port], oldest first
             team["captain"] = team["captain"] or p
             self.players.append(p)
 
@@ -442,7 +447,15 @@ class Test:
         return want, have
 
     # ---- instances
-    def start_instance(self, p, chal, kind):
+    def running(self, p):
+        """This player's instances according to CTFd: {challenge id: (host, port)}. None = no usable answer."""
+        s, r = p["client"].json("GET", "/api/v1/docker_status")
+        rows = r.get("data") if s == 200 and isinstance(r, dict) else None
+        if not isinstance(rows, list):
+            return None
+        return {int(x["challenge_id"]): (x["host"], int(x["ports"][0])) for x in rows if x.get("ports")}
+
+    def start_instance(self, p, chal):
         for _ in range(4):
             t0 = time.time()
             s, r = p["client"].json("POST", "/api/v1/container", {"id": chal["id"]}, timeout=120)
@@ -450,41 +463,90 @@ class Test:
             wait = re.search(r"Please wait (\d+) seconds", msg)
             if wait:                                   # cooldown after Stop, not a failure
                 if self.stopping.wait(int(wait.group(1)) + 1):
-                    return False
+                    return
                 continue
-            self.add(kind, time.time() - t0, s, msg)
-            if s != 200:
-                return False
-            s, st = p["client"].json("GET", "/api/v1/docker_status")
-            for item in st.get("data") or []:
-                if str(item.get("challenge_id")) == str(chal["id"]) and item.get("ports"):
-                    p["team"].update(addr=(item["host"], int(item["ports"][0])), chal=chal)
-            return True
-        return False
-
-    def stop_instance(self, team):
-        if team["chal"]:
-            chal, team["chal"], team["addr"] = team["chal"], None, None
-            team["captain"]["client"].json("POST", "/api/v1/container", {"id": chal["id"], "stop": True}, timeout=60)
-
-    def use_instance(self, team):
-        """Open the team's instance. Web answers HTTP; for nc challenges a connection is enough."""
-        if not team["addr"]:
+            self.add("start", time.time() - t0, s, msg)
+            if s == 429:                               # add() keeps no text for rate limits, but here it matters
+                with self.lock:
+                    k = "start: 429 " + msg[:90]
+                    self.errors[k] = self.errors.get(k, 0) + 1
+            if s == 200:
+                addr = (self.running(p) or {}).get(chal["id"])
+                p["inst"][chal["id"]] = addr           # None = CTFd said yes, but doesn't list it: counted as dead later
             return
-        host, port = team["addr"]
+
+    def stop_instance(self, p, cid):
+        p["inst"].pop(cid, None)
         t0 = time.time()
-        try:
-            with socket.create_connection((self.a.ipmap.get(host, host), port), timeout=10) as s:
-                s.settimeout(3)
-                s.sendall(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
-                try:
-                    s.recv(65536)
-                except OSError:
-                    pass
-            self.add("instance", time.time() - t0, 200)
-        except OSError as e:
-            if team["addr"] == (host, port):           # not just stopped by the captain
+        s, r = p["client"].json("POST", "/api/v1/container", {"id": cid, "stop": True}, timeout=60)
+        self.add("stop", time.time() - t0, s, str(r.get("message", r)))
+
+    def stop_all(self, p):
+        for cid in list(p["inst"]):
+            self.stop_instance(p, cid)
+
+    def fill(self, p, over):
+        """Open instances until the player has all of theirs, at random moments within `over` seconds."""
+        free = [c for c in self.docker if c["id"] not in p["inst"]]
+        chals = random.sample(free, max(0, min(len(free), self.per_player - len(p["inst"]))))
+        t0 = time.time()
+        for chal, at in zip(chals, sorted(random.uniform(0, over) for _ in chals)):
+            if self.stopping.wait(max(0, t0 + at - time.time())):
+                return
+            self.start_instance(p, chal)
+
+    def reach(self, addr):
+        """Open an instance. Web answers HTTP; for nc challenges a connection is enough."""
+        with socket.create_connection((self.a.ipmap.get(addr[0], addr[0]), addr[1]), timeout=10) as s:
+            s.settimeout(3)
+            s.sendall(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+            try:
+                s.recv(65536)
+            except OSError:
+                pass
+
+    def use_instance(self, p):
+        addr = random.choice([x for x in p["inst"].values() if x] or [None])
+        if addr:
+            t0 = time.time()
+            try:
+                self.reach(addr)
+                self.add("instance", time.time() - t0, 200)
+            except OSError as e:
                 self.add("instance", time.time() - t0, 0, str(e))
+
+    def check_instances(self, players):
+        """End of a phase: does every instance that was started still run, and can it be reached?"""
+        res = {"open": 0, "gone": 0, "unreachable": 0, "unknown": 0, "per_host": {}}
+
+        def one(p):
+            now, had = self.running(p), dict(p["inst"])
+            got = {"open": 0, "gone": 0, "unreachable": 0, "unknown": 0}
+            hosts = []
+            for cid in had:
+                if now is None:
+                    got["unknown"] += 1
+                elif cid not in now:
+                    got["gone"] += 1
+                    p["inst"].pop(cid)                 # opened again in the next phase
+                else:
+                    got["open"] += 1
+                    hosts.append(now[cid][0])
+                    try:
+                        self.reach(now[cid])
+                    except OSError:
+                        got["unreachable"] += 1
+            with self.lock:
+                for k, v in got.items():
+                    res[k] += v
+                for h in hosts:
+                    res["per_host"][h] = res["per_host"].get(h, 0) + 1
+        run_all(one, players)
+        res["want"] = len(players) * self.per_player
+        res["swapping"] = sum(1 for p in players if p["refill_at"])      # closed one, the next was not opened yet
+        seen = res["open"] + res["gone"]
+        res["dead"] = round(100 * (res["gone"] + res["unreachable"]) / seen, 2) if seen else None
+        return res
 
     # ---- one player
     def timed(self, c, kind, method, path, body=None, **kw):
@@ -499,18 +561,25 @@ class Test:
         c, team = p["client"], p["team"]
         every = min(300, hold)          # one file download per player every 5 min
         download_at = time.time() + random.uniform(0, 0.9) * every if self.file else None
-        restart_at = None
-        if team["captain"] is p and self.docker and hold >= 120:
-            restart_at = time.time() + random.uniform(0.2, 0.6) * hold
+        if p["inst"] and not p["swap_at"]:
+            p["swap_at"] = time.time() + random.uniform(0.2, 1) * self.a.swap
         while not self.phase_over.wait(random.uniform(*self.a.think)) and time.time() < end:
             if download_at and time.time() > download_at:
                 download_at += every
                 self.timed(c, "download", "GET", self.file, keep=False, timeout=120)
                 continue
-            if restart_at and time.time() > restart_at:   # each team swaps its instance once per phase
-                restart_at = None
-                self.stop_instance(team)
-                self.start_instance(p, random.choice(self.docker), "start")
+            if p["swap_at"] and time.time() > p["swap_at"] and p["inst"]:      # done with one: close it, open another
+                p["swap_at"] = time.time() + self.a.swap
+                old = next(iter(p["inst"]))
+                other = any(c["id"] != old and c["id"] not in p["inst"] for c in self.docker)
+                self.stop_instance(p, old)
+                p["refill_at"] = time.time() + (0 if other else self.a.cooldown + 1)      # the same one again: wait for its cooldown
+                p["avoid"] = old
+                continue
+            if p["refill_at"] and time.time() > p["refill_at"]:
+                p["refill_at"] = None
+                free = [c for c in self.docker if c["id"] not in p["inst"]]
+                self.start_instance(p, random.choice([c for c in free if c["id"] != p["avoid"]] or free))
                 continue
             x = random.random()
             if x < 0.30:
@@ -538,7 +607,7 @@ class Test:
                 self.timed(c, "page", "GET", "/scoreboard")
                 self.timed(c, "page", "GET", "/api/v1/scoreboard/top/10")
             else:
-                self.use_instance(team)
+                self.use_instance(p)
 
     def spam(self, p, end):
         """Guess flags non-stop, up to --spam-rate per second. Every 20th guess is the RIGHT flag: a rate limit must block that too."""
@@ -598,13 +667,15 @@ class Test:
             can = {c["id"] for c in r.get("data") or [] if c.get("type") != "hidden"}
             self.real = [c for c in self.real if c["id"] in can]
 
-        teams = [t for t in self.teams if t["captain"]["live"]]
-        if self.docker:
-            print("  %d instances: everyone stops, then presses Start at the same moment..." % len(teams), flush=True)
-            run_all(self.stop_instance, teams)
-            time.sleep(a.cooldown + 2)
-            jobs = [(t["captain"], self.docker[i % len(self.docker)]) for i, t in enumerate(teams)]
-            run_all(lambda j: self.start_instance(j[0], j[1], "burst"), jobs)
+        users = self.players[:a.normal] if brute else self.players       # spammers don't use instances
+        users = [p for p in users if p["live"]] if self.docker else []
+        if users:
+            missing = len(users) * self.per_player - sum(len(p["inst"]) for p in users)
+            print("  opening %d instances %s (%d in total)..." % (
+                missing, "over %d s" % a.start_over if a.start_over else "at the same moment", len(users) * self.per_player), flush=True)
+            for p in users:
+                p["refill_at"] = None
+            run_all(lambda p: self.fill(p, a.start_over), users)
 
         print("  playing for %d s..." % hold, flush=True)
         t0, cpu0 = time.time(), time.process_time()
@@ -619,9 +690,11 @@ class Test:
         else:
             run_all(lambda p: self.play(p, end, hold), live)
         t1 = time.time()
-        return self.summary(n, len(live), len(teams), t_ramp, t0, min(t1, end), (time.process_time() - cpu0) / (t1 - t0))
+        cpu = (time.process_time() - cpu0) / (t1 - t0)
+        inst = self.check_instances(users) if users else None
+        return self.summary(n, len(live), inst, t_ramp, t0, min(t1, end), cpu)
 
-    def summary(self, n, live, teams, t_ramp, t0, t1, cpu):
+    def summary(self, n, live, inst, t_ramp, t0, t1, cpu):
         with self.lock:
             hold = [s for s in self.samples if s[0] >= t0]
             ramp = [s for s in self.samples if t_ramp <= s[0]]
@@ -634,15 +707,15 @@ class Test:
             xs = [s for s in hold if s[1] == kind and s[3] != 429]
             return round(100 * sum(1 for s in xs if not 200 <= s[3] < 300) / len(xs), 2) if xs else None
         flags = [s for s in hold if s[1] == "flag"]
-        starts = [s for s in ramp if s[1] in ("burst", "start")]
-        counted = hold + [s for s in ramp if s[0] < t0 and s[1] == "burst"]
+        starts = [s for s in ramp if s[1] == "start"]
+        counted = hold + [s for s in ramp if s[0] < t0 and s[1] == "start"]
         counted = [s for s in counted if not s[1].startswith("spam") and s[1] not in ("login", "events")]
         events = [s for s in ramp if s[1] == "events"]
         spam = [s for s in hold if s[1].startswith("spam")]
         total = len(self.players)
         bad = [s for s in counted if s[3] != 429 and not 200 <= s[3] < 300]
         ph = {
-            "players": n, "live": live, "owners": teams, "t0": t0, "t1": t1,
+            "players": n, "live": live, "t0": t0, "t1": t1,
             "requests": len(counted), "rps": round(len(web) / (t1 - t0), 1),
             "median": round(statistics.median(ok), 3) if ok else None,
             "p95": round(pct(ok, 95), 3) if ok else None,
@@ -658,6 +731,8 @@ class Test:
             "login_429": sum(1 for s in ramp if s[1] == "login" and s[3] == 429),
             "starts": len(starts), "starts_ok": sum(1 for s in starts if s[3] == 200),
             "start95": round(pct([s[2] for s in starts], 95), 1) if starts else None,
+            "startfail": round(100 * sum(1 for s in starts if s[3] != 200) / len(starts), 2) if starts else None,
+            "inst": inst, "dead": inst["dead"] if inst else None,
             "flags": sum(1 for s in hold if s[1] == "flag" and s[3] == 200),
             "top_errors": sorted(errors.items(), key=lambda e: -e[1])[:5], "gen_cpu": round(100 * cpu),
         }
@@ -678,7 +753,12 @@ class Test:
         if ph["refused"]:
             print("     %s %% of the flags were refused by a rate limit" % ph["refused"])
         if ph["starts"]:
-            print("     instances started %d/%d (p95 %s s)" % (ph["starts_ok"], ph["starts"], ph["start95"]))
+            print("     instances: %d of %d starts worked (p95 %s s)" % (ph["starts_ok"], ph["starts"], ph["start95"]))
+        if inst:
+            print("     at the end: %d of %d open, %d just being swapped, %d stopped by themselves, %d can't be reached%s. Per server: %s" % (
+                inst["open"], inst["want"], inst["swapping"], inst["gone"], inst["unreachable"],
+                ", %d unknown" % inst["unknown"] if inst["unknown"] else "",
+                ", ".join("%s %d" % x for x in sorted(inst["per_host"].items())) or "-"))
         if ph["events_429"] or ph["events_bad"]:
             print("     notifications (/events): %d opened, %d refused by the per-IP limit, %d failed or dropped" % (
                 ph["events_ok"], ph["events_429"], ph["events_bad"]))
@@ -751,6 +831,8 @@ def clock_offset(a):
 
 def cmd_cleanup(a):
     cleanup(get_admin(a)[0])
+    print("Docker instances of the deleted players keep running until their time is up. To remove them now:\n"
+          "  Admin -> Docker Status -> Nuke All (this removes EVERY instance, also real ones)")
 
 
 def cmd_run(a):
@@ -766,7 +848,7 @@ def cmd_run(a):
     t = Test(a, admin, mode)
     conf = {k: (admin.json("GET", "/api/v1/configs/" + k)[1].get("data") or {}).get("value") for k in ("start", "end", "paused")}
     now = time.time()
-    need = 2 * a.baseline + sum(h + 60 for _, h in plan) + phases[-1] * 0.8 + 600       # the whole run + 10 min
+    need = 2 * a.baseline + sum(h + 60 + a.start_over for _, h in plan) + phases[-1] * 0.8 + 600       # the whole run + 10 min
     if (conf["start"] and float(conf["start"]) > now) or (conf["end"] and float(conf["end"]) < now + need):
         die("the CTF is not open now (or ends before this run would), players can't submit flags.\n"
             "       Admin -> Config -> Start and End Time: note the old times, set the end to tomorrow, put them back after.")
@@ -778,11 +860,21 @@ def cmd_run(a):
     if any(c["name"].startswith(PREFIX) for c in chals):
         die("stress-* leftovers from an old run. First: stress.py cleanup --url ...")
     if a.chal != "none":
-        want = a.chal.split(",") if a.chal else None
+        want = a.chal.split(",") if a.chal not in ("", "all") else None
         t.docker = [{"id": c["id"], "name": c["name"]} for c in chals if c["type"] == "docker"
                     and (str(c["id"]) in want if want else c.get("state", "visible") == "visible")]
         if not t.docker:
             die("no visible docker challenge. Add one, or use --chal none to test only the website")
+        _, r = admin.json("GET", "/api/v1/docker_status")
+        limit = r.get("limit") if isinstance(r, dict) else None
+        if not limit:
+            die("this site has an older plugin (instances per team). Install the one from aucc27-ctf first.")
+        t.per_player = min(a.per_player, limit, len(t.docker))
+        if t.per_player < 1:
+            die("--per-player must be at least 1")
+        if t.per_player < a.per_player:
+            print("  !! only %d instances per player: %s" % (t.per_player, "that is the limit on the Docker Config page" if limit <= len(t.docker)
+                                                             else "there are only %d docker challenges" % len(t.docker)))
     _, r = admin.json("GET", "/api/v1/users?view=admin")
     real = r.get("meta", {}).get("pagination", {}).get("total", len(r.get("data") or []))
     a.visible = real <= FRESH and not a.hidden
@@ -793,12 +885,12 @@ def cmd_run(a):
     if a.bruteforce:
         print("Mode       : BRUTE FORCE, the players below each send %g flags/s (%g/s in total at most), %d more play normally" % (
             a.spam_rate, a.spam_rate * phases[-1], a.normal))
-    owners = -(-phases[-1] // a.team_size) if mode == "teams" else phases[-1]
-    secs = 2 * a.baseline + sum(h + 30 for _, h in plan) + phases[-1] * 0.8
+    owners = a.normal if a.bruteforce else phases[-1]
+    secs = 2 * a.baseline + sum(h + 30 + (a.start_over if t.docker else 0) for _, h in plan) + phases[-1] * 0.8
     print("Site       : %s (%s mode, %d accounts exist)" % (a.url, mode, real))
     print("Phases     : " + ", ".join("%d players %.3g min" % (n, h / 60) for n, h in plan))
-    print("Instances  : %s" % ("none" if not t.docker else "up to %d at once (1 per %s), from %s" % (
-        owners, "team" if mode == "teams" else "player", ", ".join(c["name"] for c in t.docker))))
+    print("Instances  : %s" % ("none" if not t.docker else "up to %d at once (%d per player), from %s" % (
+        owners * t.per_player, t.per_player, ", ".join(c["name"] for c in t.docker))))
     print("Players    : %s" % ("visible, so the scoreboard is really tested" if a.visible else
                              "HIDDEN (%s): the scoreboard stays almost empty, its load is NOT tested" % (
                                  "--hidden" if a.hidden else "real accounts exist here")))
@@ -811,7 +903,7 @@ def cmd_run(a):
     out = a.out or time.strftime("stress-%Y%m%d-%H%M")
     os.makedirs(out, exist_ok=True)
     result = {"url": a.url, "mode": mode, "team_size": a.team_size, "hold": a.hold, "think": a.think,
-              "file_mb": a.file_mb, "normal": a.normal, "spam_rate": a.spam_rate, "clock_offset": offset, "visible": a.visible, "challenges": a.challenges, "docker": [c["name"] for c in t.docker], "started": time.time(), "phases": []}
+              "file_mb": a.file_mb, "normal": a.normal, "spam_rate": a.spam_rate, "clock_offset": offset, "visible": a.visible, "challenges": a.challenges, "docker": [c["name"] for c in t.docker], "per_player": t.per_player, "started": time.time(), "phases": []}
 
     def save():
         with open(os.path.join(out, "run.json"), "w", encoding="utf-8") as f:
@@ -837,7 +929,7 @@ def cmd_run(a):
                 print("\nMore than 25 % errors: stopping here, the next phase would tell us nothing new.")
                 break
         t.stopping.set()
-        run_all(t.stop_instance, t.teams)
+        run_all(t.stop_all, t.players)
         result["solves"] = t.check_solves()
         print("\nAccepted flags really saved: %d of %d" % result["solves"][::-1])
         if result["solves"][1] < result["solves"][0]:
@@ -853,9 +945,11 @@ def cmd_run(a):
         print("\nStopped early, cleaning up...")
         t.phase_over.set()
         t.stopping.set()
-        run_all(t.stop_instance, t.teams)
+        run_all(t.stop_all, t.players)
     finally:
+        t.phase_over.set()
         t.stopping.set()
+        run_all(t.stop_all, t.players)          # nothing to do unless the run broke off
         save()
         t.write_samples(out)
         cleanup(admin)
@@ -976,7 +1070,7 @@ def cmd_report(a):
     verdicts, reasons, icons = [], [], []
     for p in run["phases"]:
         lab, why, worst = "%d players" % p["players"], [], 0
-        checks = [("players", k, p[k]) for k in ("errors", "p95", "p99", "login", "flag", "refused", "download", "start95")]
+        checks = [("players", k, p.get(k)) for k in ("errors", "p95", "p99", "login", "flag", "refused", "download", "start95", "startfail", "dead")]
         for n, rows in table.items():
             s = dict(rows)[lab]
             checks += [(n, k, s[k]) for k in ("cpu", "ctfd", "ram", "net")] if s else []
@@ -992,7 +1086,8 @@ def cmd_report(a):
             if g:
                 title = {"cpu": "CPU", "ctfd": "CTFd workers busy (try more WORKERS first)", "ram": "RAM", "net": "network", "errors": "failed requests",
                          "p95": "page p95", "p99": "page p99", "login": "players who couldn't log in",
-                         "flag": "failed flag submissions", "refused": "flags refused by a rate limit", "download": "failed downloads", "start95": "instance start p95"}[k]
+                         "flag": "failed flag submissions", "refused": "flags refused by a rate limit", "download": "failed downloads", "start95": "instance start p95",
+                         "startfail": "instance starts that failed", "dead": "instances that stopped or can't be reached"}[k]
                 why.append("%s %.3g%s (%s)" % (title if who == "players" else who + " " + title, v, UNIT[k], LABEL[g].lower()))
         verdicts.append(worst)
         icons.append(UNPROVEN if gaps[lab] and not worst else ICON[worst])
@@ -1073,8 +1168,17 @@ def cmd_report(a):
             p["players"], p["rps"], f3(p["median"]), f3(p["p95"]), f3(p["p99"]), p["errors"], p["failed"], p["requests"],
             okp(p["login"]), okp(p["flag"]), "-" if p["refused"] is None else "%g %%" % p["refused"], okp(p["download"])))
     if any(p["starts"] for p in run["phases"]):
-        L += ["", "Instances started: " + ", ".join("%d players %d/%d (p95 %s s)" % (
-            p["players"], p["starts_ok"], p["starts"], p["start95"]) for p in run["phases"])]
+        L += ["", "## Docker instances", "", "Every player keeps %s open, and now and then closes one and opens another." % (
+                  "%d of their own" % run["per_player"] if run.get("per_player") else "one per team"), "",
+              "| Phase | Starts that worked | Start p95 | Open at the end | Just being swapped | Stopped by themselves | Can't be reached | Per server |",
+              "|---|---|---|---|---|---|---|---|"]
+        for p in run["phases"]:
+            i = p.get("inst")
+            L.append("| %d players | %d of %d | %s s | %s |" % (
+                p["players"], p["starts_ok"], p["starts"], p["start95"], "- | - | - | - | -" if not i else "%d of %d%s | %d | %d | %d | %s" % (
+                    i["open"], i["want"], " (%d unknown)" % i["unknown"] if i["unknown"] else "", i["swapping"], i["gone"], i["unreachable"],
+                    ", ".join("%s: %d" % x for x in sorted(i["per_host"].items())) or "-")))
+        L += ["", "For the RAM of the challenge servers, run `record` on each of them too."]
     if run.get("solves"):
         L += ["", "Data check: %d correct flags accepted, **%d saved** in the database.%s" % (
             *run["solves"], " %d more could not be checked." % run["unchecked"] if run.get("unchecked") else "")]
@@ -1155,7 +1259,10 @@ def main():
     p.add_argument("--challenges", type=int, default=CHALS, help="temporary challenges to solve (default %d)" % CHALS)
     p.add_argument("--hidden", action="store_true", help="hide the players from the scoreboard (always so if real accounts exist)")
     p.add_argument("--team-size", type=int, default=4)
-    p.add_argument("--chal", default="none", help="docker challenge IDs to also start instances (not tested yet; default: none)")
+    p.add_argument("--chal", default="none", help="also start Docker instances: all, or challenge IDs like 3,7,9 (default: none)")
+    p.add_argument("--per-player", type=int, default=3, help="instances each player keeps open (default 3, at most the plugin's limit)")
+    p.add_argument("--start-over", type=int, default=60, help="open new instances over this many seconds (default 60, 0 = all at the same moment)")
+    p.add_argument("--swap", type=int, default=600, help="each player swaps one instance for another every so many seconds (default 600)")
     p.add_argument("--think", default="3-10", help="seconds between actions of one player")
     p.add_argument("--file-mb", type=float, default=5, help="size of the test download, 0 = off")
     p.add_argument("--cooldown", type=int, default=30, help="the plugin's cooldown after Stop")

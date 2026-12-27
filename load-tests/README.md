@@ -20,8 +20,36 @@ python3 stress.py report full platform.csv
 
 - `--connect SERVER-IP --insecure`: straight to the server instead of through Cloudflare. Allow your address in `EXTRA=` first (`harden-platform.sh`).
 - `--bruteforce --phases 125:120 --spam-rate 0.2`: 125 players spam flags while 12 play normally.
-- `--chal ID`: also start Docker instances. Still 1 per team, not 3 per player.
+- `--chal all`: also start Docker instances, see below.
 - Run was cut off? `python3 stress.py cleanup --url https://SITE`
+
+## Website and instances together: `stress.py run --chal all`
+
+The full rehearsal. Every player opens 3 instances of their own, uses them, and now and then closes one and opens another.
+100 players = 300 instances. You need: the plugin from this repo, the real challenges, and all challenge servers.
+
+```bash
+# on the platform and on EVERY challenge server, each with its own name
+sudo python3 stress.py record platform --link 200
+sudo python3 stress.py record chal-1 --link 200
+
+# on another computer. Start small:
+python3 stress.py run --url https://SITE --chal all --phases 10 --out small
+# then the real one: up to 100 players, the last step for 2 hours
+python3 stress.py run --url https://SITE --chal all --phases 10,25,50,75,100:7200 --out rehearsal
+
+python3 stress.py report rehearsal platform.csv chal-1.csv chal-2.csv chal-3.csv
+```
+
+After each step it checks every instance: is it still running, can it be reached, and how many are on each server?
+
+- `--chal 3,7,9`: only these challenges
+- `--per-player 3`: at most the limit on the Docker Config page
+- `--start-over 60`: new instances are opened over 60 seconds. `0` = everyone presses Start at the same moment
+- `--swap 600`: every player swaps one instance every 10 minutes. Keep it well below the lifetime of an instance, or old ones count as "stopped by themselves"
+- `--cooldown 30`: the same as on the Docker Config page
+
+The fake players pick challenges at random and don't solve them. Real players like some challenges more than others, so one server can get more than its share.
 
 ## Challenge server: `chaltest.py`
 
