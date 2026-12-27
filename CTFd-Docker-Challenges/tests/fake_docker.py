@@ -8,6 +8,7 @@ IMAGES = {"ctf/web1:latest": ["80/tcp"], "ctf/crypto1:latest": ["1337/tcp"], "ot
 CONTAINERS = {}  # id -> dict
 LISTENERS = {}
 FAIL_NEXT = []
+NO_DELETE = [0]  # next N deletes answer 500, the container stays
 BREAK_LIST = [0]  # next N container listings answer 500  # messages for the next N /start calls
 STARTS = []
 import socket, threading, time as _t
@@ -71,6 +72,9 @@ def start(cid):
 
 @app.route("/containers/<ref>", methods=["DELETE"])
 def delete(ref):
+    if NO_DELETE[0] > 0:
+        NO_DELETE[0] -= 1
+        return jsonify({"message": "driver failed to remove root filesystem"}), 500
     for cid, c in list(CONTAINERS.items()):
         if cid == ref or c["name"] == ref:
             del CONTAINERS[cid]; LOG.append(("delete", c["name"]))
@@ -104,6 +108,11 @@ def inspect(cid):
 @app.route("/_break")
 def brk():
     BREAK_LIST[0] = int(request.args["n"])
+    return "ok"
+
+@app.route("/_nodelete")
+def nodelete():
+    NO_DELETE[0] = int(request.args["n"])
     return "ok"
 
 @app.route("/_kill")

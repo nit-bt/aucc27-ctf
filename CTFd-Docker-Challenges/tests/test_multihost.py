@@ -406,9 +406,98 @@ def run_limit():
         r = jack.post("/api/v1/challenges/attempt", json={"challenge_id": web, "submission": "flag{web}"})
         check(r.get_json()["data"]["status"] == "correct" and jack.get("/api/v1/users/me/solves").get_json()["meta"]["count"] == 1,
               "flag is saved even when the challenge server is down")
+        check(len(fake(2401)["containers"]) == 1 and running(jack) == [], "the instance is gone for the player, the container is still on the dead server")
         h = dc.get_host(1); h.hostname = real; db.session.commit()
-        for c in fake(2401)["containers"]:        # that server was "down", so its container is still there
-            requests.delete("http://127.0.0.1:2401/containers/%s?force=true" % c["Id"])
+        admin.get("/admin/docker_status")
+        check(fake(2401)["containers"] == [] and dc.DockerChallengeTracker.query.count() == 0, "server is back: the sweep removes the container that was left")
+    destroy_ctfd(app)
+
+
+def run_removal():
+    print("\n== FAILED REMOVALS, REPLACE ORDER, FIRST START ==")
+    import threading
+    app = create_ctfd(enable_plugins=True)
+    with app.app_context():
+        admin, (web, crypto) = setup_hosts_and_chals(app, limit=1)
+        from CTFd.cache import cache
+        from CTFd.models import Users
+        from CTFd.plugins import docker_challenges as dc
+        T = dc.DockerChallengeTracker
+        for i in (1, 2):
+            dc.get_host(i).cooldown_sec = 0
+        db.session.commit()
+        gen_user(app.db, name="kim", email="kim@x.com")
+        kim = login_as_user(app, name="kim")
+        A = "http://127.0.0.1:2401"
+        go = lambda i, **k: kim.post("/api/v1/container", json=dict(id=i, **k))
+        mine = lambda: [d["challenge_id"] for d in kim.get("/api/v1/docker_status").get_json()["data"]]
+
+        # Docker answers the delete with an error: keep the row, retry later
+        go(web)
+        requests.get(A + "/_nodelete", params={"n": 1})
+        check(go(web, stop=True).status_code == 200 and mine() == [], "Stop while Docker can't delete: gone for the player")
+        t = T.query.all()
+        check(len(t) == 1 and t[0].removing == 1 and len(fake(2401)["containers"]) == 1, "but the row stays, marked as removing")
+        check("being removed" in admin.get("/admin/docker_status").get_data(as_text=True) or T.query.count() == 0, "admin sees it, or it was just cleaned up")
+        cache.delete("docker_sweep_lock"); kim.get("/api/v1/docker_status")
+        check(fake(2401)["containers"] == [] and T.query.count() == 0, "the next sweep removes container and row")
+
+        # a pending removal doesn't take the player's place
+        go(web); requests.get(A + "/_nodelete", params={"n": 2}); go(web, stop=True)
+        check(go(crypto).status_code == 200 and mine() == [crypto], "limit 1: a pending removal doesn't block a new instance")
+        requests.get(A + "/_nodelete", params={"n": 0}); admin.get("/admin/docker_status")
+        check(fake(2401)["containers"] == [] and mine() == [crypto], "retry removes only the pending one")
+
+        # Nuke All with one container that can't be deleted
+        go(crypto, stop=True); go(web); requests.get(A + "/_nodelete", params={"n": 1})
+        j = admin.post("/api/v1/nuke", json={"all": True}).get_json()
+        check(j["removed"] == 0 and j["failed"] == 1 and T.query.count() == 1, "nuke reports the failure and keeps the row")
+        j = admin.post("/api/v1/nuke", json={"all": True}).get_json()
+        check(j["removed"] == 1 and T.query.count() == 0 and fake(2401)["containers"] == [], "nuke again clears it")
+
+        # replace: the old one only stops once the new one runs
+        go(crypto)
+        c = Challenges.query.filter_by(id=web).first(); good = c.docker_image
+        c.docker_image = "ctf/gone:latest"; db.session.commit()
+        r = go(web, replace=crypto)
+        check(r.status_code == 403 and "not available" in r.get_data(as_text=True) and mine() == [crypto], "replace with a missing image: the old instance keeps running")
+        c = Challenges.query.filter_by(id=web).first(); c.docker_image = good; db.session.commit()
+        requests.get(A + "/_fail", params={"kind": "other", "n": 1})
+        r = go(web, replace=crypto)
+        check(r.status_code == 500 and "Crypto 1 is still running" in r.get_data(as_text=True) and mine() == [crypto], "replace when the start fails: old one keeps running, message says so")
+        check(go(web, replace=crypto).status_code == 200 and mine() == [web] and fake(2402, tls=True)["containers"] == [], "replace that works: exactly one left")
+        age_trackers(app, 400)
+        c = Challenges.query.filter_by(id=web).first(); c.docker_image = "ctf/gone:latest"; db.session.commit()
+        check(go(web).status_code == 403 and mine() == [web], "revert with a missing image: the old instance keeps running")
+        c = Challenges.query.filter_by(id=web).first(); c.docker_image = good; db.session.commit()
+        requests.get(A + "/_fail", params={"kind": "other", "n": 1})
+        r = go(web)
+        check(r.status_code == 500 and "press Start" in r.get_data(as_text=True) and mine() == [], "revert when the start fails: says what to do")
+        check(go(web).status_code == 200, "and Start works right away")
+
+        # lock: a request that took too long must not release the lock of the next one
+        lock = "docker_owner_lock_user_%s" % Users.query.filter_by(name="kim").first().id
+        real = dc.sweep_stale
+        def slow(force=False):
+            cache.set(lock, "somebody else", timeout=60)       # as if ours ran out and a new request took it
+            return 0
+        dc.sweep_stale = slow
+        go(web, stop=True); dc.sweep_stale = real
+        check(cache.get(lock) == "somebody else", "an expired request doesn't release a newer request's lock")
+        cache.delete(lock)
+        admin.post("/api/v1/nuke", json={"all": True})
+
+        # first start: another worker created the tables a moment earlier
+        from sqlalchemy.exc import OperationalError
+        calls, create = [], app.db.create_all
+        def clash():
+            calls.append(1)
+            if len(calls) < 3:
+                raise OperationalError("CREATE TABLE docker_hosts", {}, Exception("(1050, \"Table 'docker_hosts' already exists\")"))
+            return create()
+        app.db.create_all = clash
+        dc.create_tables(app); app.db.create_all = create
+        check(len(calls) == 3, "table already exists on the first start: tries again instead of stopping CTFd")
     destroy_ctfd(app)
 
 
@@ -694,6 +783,7 @@ def run_time_settings():
         with db.engine.begin() as conn:
             conn.execute(text("DROP INDEX IF EXISTS ix_docker_host_tracker_expires"))
             conn.execute(text("ALTER TABLE docker_host_tracker DROP COLUMN expires"))
+            conn.execute(text("ALTER TABLE docker_host_tracker DROP COLUMN removing"))
             for c in ("lifetime_min", "revert_min", "cooldown_sec"):
                 conn.execute(text("ALTER TABLE docker_hosts DROP COLUMN %s" % c))
             conn.execute(text("INSERT INTO docker_host_tracker (user_id, docker_image, timestamp, revert_time, instance_id, ports, host, host_id, challenge_id, challenge) "
@@ -705,7 +795,7 @@ def run_time_settings():
         insp = inspect(db.engine)
         hcols = {c["name"] for c in insp.get_columns("docker_hosts")}
         tcols = {c["name"] for c in insp.get_columns("docker_host_tracker")}
-        check({"lifetime_min", "revert_min", "cooldown_sec"} <= hcols and "expires" in tcols, "migration adds the missing columns")
+        check({"lifetime_min", "revert_min", "cooldown_sec"} <= hcols and {"expires", "removing"} <= tcols, "migration adds the missing columns")
         with db.engine.connect() as conn:
             row = conn.execute(text("SELECT expires FROM docker_host_tracker WHERE instance_id='legacy'")).fetchone()
             hv = conn.execute(text("SELECT lifetime_min, revert_min, cooldown_sec FROM docker_hosts WHERE id=1")).fetchone()
@@ -764,6 +854,7 @@ if __name__ == "__main__":
     run_users_mode()
     run_teams_mode()
     run_limit()
+    run_removal()
     run_robustness()
     run_dead_instances()
     run_time_settings()

@@ -19,7 +19,9 @@ import os
 import random
 import re
 import tempfile
+import time
 import traceback
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +30,7 @@ import requests
 from flask import Blueprint, abort, redirect, render_template, request, url_for
 from flask_restx import Namespace, Resource
 from markupsafe import escape
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from CTFd.api import CTFd_API_v1
 from CTFd.cache import cache
@@ -63,12 +66,13 @@ LEGACY_LIFETIME_SEC = 7200  # for instances created before lifetimes were stored
 PORT_HOLD = 120           # a picked port stays reserved this long, so parallel starts can't pick it too
 START_ATTEMPTS = 3        # retries with fresh ports if Docker says a port is taken
 SWEEP_EVERY = 60          # global stale-container sweep runs at most once per this many seconds
-SWEEP_BATCH = 25          # max containers removed per sweep (keeps one request from taking long)
+SWEEP_BATCH = 50          # max containers removed per sweep (keeps one request from taking long)
 SWEEP_TIMEOUT = 3         # Docker API timeout used by the sweep
 NUKE_TIMEOUT = 8          # per container when an admin removes everything (done in parallel)
 NUKE_PARALLEL = 16
 DEFAULT_MAX_INSTANCES = 3 # instances one player may run at the same time
 MAX_INSTANCES_KEY = "docker_max_instances"   # CTFd config key, set on the Docker Config page
+OWNER_LOCK = 300          # a player's request can't take longer than this, even with a very slow Docker host
 ALIVE_TIMEOUT = 3         # Docker API timeout when checking a player's container is still running
 
 
@@ -137,6 +141,8 @@ class DockerChallengeTracker(db.Model):
     host_id = db.Column(db.Integer, index=True)
     challenge_id = db.Column(db.Integer, index=True)
     challenge = db.Column(db.String(256))
+    # 1 = the player is done with it, but Docker did not confirm the removal yet. Hidden from players, retried by the sweep.
+    removing = db.Column(db.Integer, default=0)
 
 
 class DockerChallenge(Challenges):
@@ -340,32 +346,32 @@ def create_container(docker, image, owner):
 
 
 def delete_container(docker, instance_id, timeout=API_TIMEOUT):
-    """Force-remove a container. Returns False if the host couldn't be reached."""
+    """Force-remove a container. True only when Docker confirms that it is gone."""
     try:
-        do_request(
+        r = do_request(
             docker,
             "/containers/%s?force=true" % instance_id,
             method="DELETE",
             headers={"Content-Type": "application/json"},
             timeout=timeout,
         )
-        return True
     except DockerError:
         traceback.print_exc()
         return False
+    return r.status_code in (200, 204, 404)      # 404 = already gone
 
 
-def remove_tracked(entry):
-    """Kill a tracked container on its own host and drop the tracker row."""
-    delete_container(get_host(entry.host_id), entry.instance_id)
-    DockerChallengeTracker.query.filter_by(id=entry.id).delete()
-    db.session.commit()
+def remove_tracked(entry, timeout=API_TIMEOUT):
+    """Remove one tracked container. See remove_many."""
+    return remove_many([entry], timeout)[1] == 0
 
 
 def remove_many(entries, timeout):
-    """Remove several tracked containers in parallel, so one slow or dead host can't hold up the rest.
+    """Remove tracked containers in parallel, so one slow or dead host can't hold up the rest.
 
-    Tracker rows are dropped either way; the sweep / dead-instance check catch any leftover.
+    A row is only deleted when Docker confirms that the container is gone. Otherwise it is marked
+    "removing": the player no longer sees it and it doesn't count for the limit, and the sweep
+    tries again until it works. So no container is forgotten on a host.
     Returns (removed, failed).
     """
     if not entries:
@@ -375,19 +381,24 @@ def remove_many(entries, timeout):
     for t in entries:
         if t.host_id not in hosts:
             hosts[t.host_id] = get_host(t.host_id)
-        jobs.append((hosts[t.host_id], t.instance_id))
-    ids = [t.id for t in entries]
+        jobs.append((t.id, hosts[t.host_id], t.instance_id))
 
     def kill(job):
-        host, instance_id = job
-        return host is not None and delete_container(host, instance_id, timeout=timeout)
+        _, host, instance_id = job
+        # host deleted from Docker Config: nobody left to ask, so forget the row
+        return host is None or delete_container(host, instance_id, timeout=timeout)
 
     with ThreadPoolExecutor(max_workers=min(NUKE_PARALLEL, len(jobs))) as ex:
         results = list(ex.map(kill, jobs))
-    DockerChallengeTracker.query.filter(DockerChallengeTracker.id.in_(ids)).delete(synchronize_session=False)
+    gone = [job[0] for job, ok in zip(jobs, results) if ok]
+    left = [job[0] for job, ok in zip(jobs, results) if not ok]
+    rows = DockerChallengeTracker.query
+    if gone:
+        rows.filter(DockerChallengeTracker.id.in_(gone)).delete(synchronize_session=False)
+    if left:
+        rows.filter(DockerChallengeTracker.id.in_(left)).update({"removing": 1}, synchronize_session=False)
     db.session.commit()
-    failed = results.count(False)
-    return len(results) - failed, failed
+    return len(gone), len(left)
 
 
 def nuke_all():
@@ -395,35 +406,38 @@ def nuke_all():
     return remove_many(DockerChallengeTracker.query.all(), NUKE_TIMEOUT)
 
 
+def host_answers(host):
+    try:
+        return do_request(host, "/_ping", timeout=SWEEP_TIMEOUT).status_code == 200
+    except DockerError:
+        return False
+
+
 def sweep_stale(force=False):
-    """Remove EVERY player's containers whose lifetime is over.
+    """Remove EVERY player's containers whose lifetime is over, and retry removals that failed before.
 
     Runs as a side effect of normal traffic (players opening docker challenges,
     starting containers, admins opening Docker Status), at most once per
-    SWEEP_EVERY seconds across all workers. A host that can't be reached is
-    skipped for the rest of the sweep; its tracker rows are still dropped.
+    SWEEP_EVERY seconds across all workers. Hosts that don't answer are left for the next sweep.
     """
     if not force and not cache.add("docker_sweep_lock", 1, timeout=SWEEP_EVERY):
         return 0
     now = unix_time(datetime.utcnow())
-    stale = (
-        DockerChallengeTracker.query.filter(
-            DockerChallengeTracker.expires.isnot(None), DockerChallengeTracker.expires <= now
-        )
-        .order_by(DockerChallengeTracker.expires)
-        .limit(SWEEP_BATCH)
-        .all()
-    )
-    dead_hosts = set()
-    for t in stale:
-        if t.host_id not in dead_hosts:
-            host = get_host(t.host_id)
-            if host is None or not delete_container(host, t.instance_id, timeout=SWEEP_TIMEOUT):
-                dead_hosts.add(t.host_id)
-        DockerChallengeTracker.query.filter_by(id=t.id).delete()
-    if stale:
+    T = DockerChallengeTracker
+    over = db.and_(T.expires.isnot(None), T.expires <= now)
+    host_ids = [h for (h,) in db.session.query(T.host_id).filter(db.or_(over, T.removing == 1)).distinct()]
+    if not host_ids:
+        return 0
+    hosts = {i: get_host(i) for i in host_ids}
+    up = [i for i, h in hosts.items() if h is None or host_answers(h)]
+    down = [i for i in host_ids if i not in up]
+    if down:                                    # expired there: gone for the player, removed once the host is back
+        T.query.filter(over, T.host_id.in_(down)).update({"removing": 1}, synchronize_session=False)
         db.session.commit()
-    return len(stale)
+    if not up:
+        return 0
+    stale = T.query.filter(db.or_(over, T.removing == 1), T.host_id.in_(up)).order_by(T.expires).limit(SWEEP_BATCH).all()
+    return remove_many(stale, SWEEP_TIMEOUT)[0]
 
 
 def container_alive(docker, instance_id):
@@ -460,11 +474,8 @@ def prune_dead(user_id):
         if alive is None:
             unreachable.add(t.host_id)     # don't wait for the same dead host once per instance
         elif alive is False:
-            delete_container(host, t.instance_id, timeout=ALIVE_TIMEOUT)  # remove the stopped leftover
-            DockerChallengeTracker.query.filter_by(id=t.id).delete()
+            remove_tracked(t, timeout=ALIVE_TIMEOUT)  # remove the stopped leftover
             removed += 1
-    if removed:
-        db.session.commit()
     return removed
 
 
@@ -486,7 +497,8 @@ def req_arg(name):
 
 def owned_by(user_id):
     """Instances started by this player. Teammates each have their own, also of the same challenge."""
-    return DockerChallengeTracker.query.filter_by(user_id=str(user_id))
+    T = DockerChallengeTracker
+    return T.query.filter(T.user_id == str(user_id), db.or_(T.removing.is_(None), T.removing == 0))
 
 
 def max_instances():
@@ -627,7 +639,7 @@ def define_docker_status(app):
                     "id": t.id,
                     "owner": owner or "?",
                     "docker_image": t.docker_image,
-                    "challenge": t.challenge,
+                    "challenge": t.challenge + (" (being removed)" if t.removing else ""),
                     "instance_id": t.instance_id,
                     "host_name": hosts.get(t.host_id, "?"),
                     "address": "%s:%s" % (t.host, t.ports),
@@ -741,13 +753,14 @@ class ContainerAPI(Resource):
                 return abort(403, "You need a team first")
 
         # One start/stop/revert at a time per player: stops double-clicks from going over the limit.
-        lock_key = "docker_owner_lock_user_%s" % user.id
-        if not cache.add(lock_key, 1, timeout=60):
+        lock_key, mine = "docker_owner_lock_user_%s" % user.id, uuid.uuid4().hex
+        if not cache.add(lock_key, mine, timeout=OWNER_LOCK):
             return abort(429, "Your previous request is still running, try again in a few seconds.")
         try:
             return self._handle(chal, docker, user, team)
         finally:
-            cache.delete(lock_key)
+            if cache.get(lock_key) == mine:      # never release a lock that a newer request holds
+                cache.delete(lock_key)
 
     def _handle(self, chal, docker, user, team):
         sweep_stale()
@@ -780,18 +793,16 @@ class ContainerAPI(Resource):
                 "To prevent abuse, Revert unlocks %s after starting (%d:%02d left). You can Stop any time."
                 % (_human(docker.revert_seconds), wait // 60, wait % 60),
             )
-        if check is not None:
-            remove_tracked(check)
-        else:
+        if check is None:
             ready_at = cache.get(cooldown_key)
             if ready_at and int(ready_at) > now:
                 return abort(403, "Please wait %d seconds before starting a new container." % (int(ready_at) - now))
 
-        limit = max_instances()
+        limit, other = max_instances(), None
         others = owned_by(user.id).order_by(DockerChallengeTracker.timestamp).all()
         if check is None and len(others) >= limit:
             # "replace": which one to stop for this one. True = the only one that runs.
-            replace, other = req_arg("replace"), None
+            replace = req_arg("replace")
             if replace is True and len(others) == 1:
                 other = others[0]
             elif replace and not isinstance(replace, bool):
@@ -806,23 +817,25 @@ class ContainerAPI(Resource):
                     "message": "You already have %d instance%s running:<br>%s<br>Please stop one first. You can only run %s at a time."
                                % (len(others), "" if len(others) == 1 else "s", names, limit),
                 }, 403
-            # The player chose "stop <other> and start this one": stop it like the Stop button
-            # would (same cooldown on that challenge), then carry on starting this one.
-            other_host = get_host(other.host_id)
-            other_chal_id = other.challenge_id
-            remove_tracked(other)
-            if other_host is not None and other_host.cooldown_seconds:
-                other_key = "docker_cooldown_user_%s_%s" % (user.id, other_chal_id)
-                cache.set(other_key, now + other_host.cooldown_seconds, timeout=other_host.cooldown_seconds)
 
+        # Check the host and the image before anything of the player's is stopped
+        reverting = False
         try:
             allowed = get_repositories(docker, tags=True, repos=docker.repositories)
             if chal.docker_image not in allowed:
                 return abort(403, "Image for this challenge is not available. Tell an admin.")
+            if check is not None:       # revert: the new one gets the same name, so the old one has to go first
+                reverting = True
+                remove_tracked(check)
             cid, ports = create_container(docker, chal.docker_image, "%s/%s" % (user.id, chal.id))
         except DockerError as e:
             traceback.print_exc()
-            return abort(500, "Could not start container: %s" % e)
+            hint = ""
+            if reverting:
+                hint = " Your old instance was already removed, press Start to try again."
+            elif other is not None:
+                hint = " Nothing was stopped, %s is still running." % escape(other.challenge)
+            return abort(500, "Could not start container: %s%s" % (e, hint))
 
         entry = DockerChallengeTracker(
             team_id=str(team.id) if team is not None else None,
@@ -840,6 +853,14 @@ class ContainerAPI(Resource):
         )
         db.session.add(entry)
         db.session.commit()
+        if other is not None:
+            # The player chose "stop <other> and start this one". The new one runs, so now stop the other
+            # like the Stop button would (same cooldown on that challenge).
+            other_host, other_chal_id = get_host(other.host_id), other.challenge_id
+            remove_tracked(other)
+            if other_host is not None and other_host.cooldown_seconds:
+                other_key = "docker_cooldown_user_%s_%s" % (user.id, other_chal_id)
+                cache.set(other_key, now + other_host.cooldown_seconds, timeout=other_host.cooldown_seconds)
         return {"success": True}
 
 
@@ -969,7 +990,7 @@ def migrate_columns():
             ("revert_min", "INTEGER DEFAULT %d" % DEFAULT_REVERT_MIN),
             ("cooldown_sec", "INTEGER DEFAULT %d" % DEFAULT_COOLDOWN_SEC),
         ],
-        "docker_host_tracker": [("expires", "INTEGER")],
+        "docker_host_tracker": [("expires", "INTEGER"), ("removing", "INTEGER DEFAULT 0")],
     }
     with db.engine.begin() as conn:
         for table, cols in wanted.items():
@@ -988,9 +1009,23 @@ def migrate_columns():
                     ))
 
 
+def create_tables(app, tries=10):
+    """Every gunicorn worker runs this at the same moment on the first start. The slower one gets
+    "table (or column) already exists": wait a moment and look again, instead of stopping CTFd."""
+    for left in range(tries - 1, -1, -1):
+        try:
+            app.db.create_all()
+            migrate_columns()
+            return
+        except (OperationalError, ProgrammingError):
+            db.session.rollback()
+            if not left:
+                raise
+            time.sleep(0.5)
+
+
 def load(app):
-    app.db.create_all()
-    migrate_columns()
+    create_tables(app)
     CHALLENGE_CLASSES["docker"] = DockerChallengeType
 
     @app.template_filter("datetimeformat")

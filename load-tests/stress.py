@@ -53,6 +53,7 @@ LIMITS = {
     "p99":     (5, 5),       # s
     "login":   (1, 1),       # % of players who never got in
     "flag":    (1, 1),       # % of flag submissions that failed
+    "refused": (1, 5),       # % of flag submissions refused by a rate limit (429), without the --bruteforce spammers
     "download": (1, 1),      # % of file downloads that failed
     "start95": (10, 20),     # s, pressing Start
 }
@@ -631,6 +632,7 @@ class Test:
             """% of these requests that failed; None if there were none. Rate limits (429) don't count."""
             xs = [s for s in hold if s[1] == kind and s[3] != 429]
             return round(100 * sum(1 for s in xs if not 200 <= s[3] < 300) / len(xs), 2) if xs else None
+        flags = [s for s in hold if s[1] == "flag"]
         starts = [s for s in ramp if s[1] in ("burst", "start")]
         counted = hold + [s for s in ramp if s[0] < t0 and s[1] == "burst"]
         counted = [s for s in counted if not s[1].startswith("spam") and s[1] not in ("login", "events")]
@@ -644,7 +646,8 @@ class Test:
             "median": round(statistics.median(ok), 3) if ok else None,
             "p95": round(pct(ok, 95), 3) if ok else None,
             "p99": round(pct(ok, 99), 3) if ok else None,
-            "login": round(100 * (total - live) / total, 2), "flag": failed("flag"), "download": failed("download"),
+            "login": round(100 * (total - live) / total, 2), "flag": failed("flag"),
+            "refused": round(100 * sum(1 for s in flags if s[3] == 429) / len(flags), 2) if flags else None, "download": failed("download"),
             "downloads": sum(1 for s in hold if s[1] == "download"),
             "failed": len(bad), "errors": round(100 * len(bad) / max(1, len(counted)), 2),
             "limited": sum(1 for s in hold if s[3] == 429 and s[1] != "events"),
@@ -671,6 +674,8 @@ class Test:
             print("  the %d normal players:" % self.a.normal)
         print("  -> %s req/s, median %s s, p95 %s s, p99 %s s, errors %s %%, %d flags, %d downloads" % (
             ph["rps"], ph["median"], ph["p95"], ph["p99"], ph["errors"], ph["flags"], ph["downloads"]), flush=True)
+        if ph["refused"]:
+            print("     %s %% of the flags were refused by a rate limit" % ph["refused"])
         if ph["starts"]:
             print("     instances started %d/%d (p95 %s s)" % (ph["starts_ok"], ph["starts"], ph["start95"]))
         if ph["events_429"] or ph["events_bad"]:
@@ -834,6 +839,8 @@ def cmd_run(a):
         run_all(t.stop_instance, t.teams)
         result["solves"] = t.check_solves()
         print("\nAccepted flags really saved: %d of %d" % result["solves"][::-1])
+        if result["solves"][1] < result["solves"][0]:
+            print("  !! CRITICAL: %d accepted flags are not in the database" % (result["solves"][0] - result["solves"][1]))
         result["unchecked"] = t.unchecked
         if t.unchecked:
             print("  !! %d more could not be checked (site not reachable from here)" % t.unchecked)
@@ -952,13 +959,23 @@ def cmd_report(a):
             if not any(r["containers"] for r in rows):
                 g.append("%s containers not visible" % n)
         gaps[lab] = g
+    # older runs have no "refused": work it out, unless spammers are mixed in
+    for p in run["phases"]:
+        if "refused" not in p:
+            tried = p["flags"] + p["limited"]
+            p["refused"] = None if p.get("spam") or not tried else round(100 * p["limited"] / tried, 2)
+    # were all accepted flags really saved?
+    accepted, saved = run.get("solves") or (None, None)
+    lost = accepted - saved if accepted is not None else 0
+    unsure = "accepted flags were not checked (run stopped early)" if accepted is None else \
+             "%d accepted flags could not be checked" % run["unchecked"] if run.get("unchecked") else ""
     missing = ["%s (%s)" % (n, lab) for n, rows in table.items() for lab, s in rows if s is None]
 
     # verdict per phase + every limit that was crossed
     verdicts, reasons, icons = [], [], []
     for p in run["phases"]:
         lab, why, worst = "%d players" % p["players"], [], 0
-        checks = [("players", k, p[k]) for k in ("errors", "p95", "p99", "login", "flag", "download", "start95")]
+        checks = [("players", k, p[k]) for k in ("errors", "p95", "p99", "login", "flag", "refused", "download", "start95")]
         for n, rows in table.items():
             s = dict(rows)[lab]
             checks += [(n, k, s[k]) for k in ("cpu", "ctfd", "ram", "net")] if s else []
@@ -974,7 +991,7 @@ def cmd_report(a):
             if g:
                 title = {"cpu": "CPU", "ctfd": "CTFd workers busy (try more WORKERS first)", "ram": "RAM", "net": "network", "errors": "failed requests",
                          "p95": "page p95", "p99": "page p99", "login": "players who couldn't log in",
-                         "flag": "failed flag submissions", "download": "failed downloads", "start95": "instance start p95"}[k]
+                         "flag": "failed flag submissions", "refused": "flags refused by a rate limit", "download": "failed downloads", "start95": "instance start p95"}[k]
                 why.append("%s %.3g%s (%s)" % (title if who == "players" else who + " " + title, v, UNIT[k], LABEL[g].lower()))
         verdicts.append(worst)
         icons.append(UNPROVEN if gaps[lab] and not worst else ICON[worst])
@@ -989,6 +1006,11 @@ def cmd_report(a):
         if v:
             break
         contiguous = p["players"]
+    if lost:
+        L += ["**Result: CRITICAL.** %d of %d accepted flags are **not in the database**. Find out why before anything else." % (lost, accepted), "",
+              "Speed and load only:", ""]
+    elif unsure:
+        L += ["> ⚠️ **Not proven:** %s." % unsure, ""]
     if UNPROVEN in icons and not any(verdicts):
         L.append("**Result:** no limit was crossed in what was measured, but measurements are **missing**. This does not prove the server is healthy.")
     elif len(good) == len(run["phases"]):
@@ -1030,13 +1052,13 @@ def cmd_report(a):
 
     f3 = lambda v: "-" if v is None else "%.2f s" % v          # noqa: E731
     L += ["## What players felt", "",
-          "| Phase | Requests/s | Median | p95 | p99 | Failed | Login OK | Flags OK | Downloads OK |",
-          "|---|---|---|---|---|---|---|---|---|"]
+          "| Phase | Requests/s | Median | p95 | p99 | Failed | Login OK | Flags OK | Flags refused (rate limit) | Downloads OK |",
+          "|---|---|---|---|---|---|---|---|---|---|"]
     okp = lambda v: "-" if v is None else "%g %%" % round(100 - v, 2)      # noqa: E731
     for p in run["phases"]:
-        L.append("| %d players | %.1f | %s | %s | %s | %s %% (%d of %d) | %s | %s | %s |" % (
+        L.append("| %d players | %.1f | %s | %s | %s | %s %% (%d of %d) | %s | %s | %s | %s |" % (
             p["players"], p["rps"], f3(p["median"]), f3(p["p95"]), f3(p["p99"]), p["errors"], p["failed"], p["requests"],
-            okp(p["login"]), okp(p["flag"]), okp(p["download"])))
+            okp(p["login"]), okp(p["flag"]), "-" if p["refused"] is None else "%g %%" % p["refused"], okp(p["download"])))
     if any(p["starts"] for p in run["phases"]):
         L += ["", "Instances started: " + ", ".join("%d players %d/%d (p95 %s s)" % (
             p["players"], p["starts_ok"], p["starts"], p["start95"]) for p in run["phases"])]
@@ -1086,7 +1108,7 @@ def cmd_report(a):
               ("%+.1f s" % off, ", corrected") if run.get("clock_offset") is not None else ("not compared", "")),
           "- Tool: `tools/stress.py` (plugin repo).", "",
           "Limits (tight / scale): CPU and CTFd workers %g / %g %%, RAM %g / %g %%, network %g / %g %% of the port, all as the worst full minute. "
-          "Scale also if: failed requests >= %g %%, p95 >= %g s, p99 >= %g s, any container restart or crash." % (
+          "Scale also if: failed requests >= %g %%, p95 >= %g s, p99 >= %g s, any container restart or crash, any accepted flag that is not saved. Refusals by a rate limit (429) are not failures; 1 %% is tight, 5 %% scale." % (
               *LIMITS["cpu"], *LIMITS["ram"], *LIMITS["net"], LIMITS["errors"][1], LIMITS["p95"][1], LIMITS["p99"][1]), ""]
     path = os.path.join(a.run_dir, "report.md")
     with open(path, "w", encoding="utf-8") as f:

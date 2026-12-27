@@ -19,6 +19,7 @@ Lets players spin up their own container per challenge, and lets you spread chal
 | Stop | Only after 5 min | Any time (cooldown before restarting that challenge, default 30 s) |
 | Old containers (2 h+) | Removed only when the *same* player starts another one, so abandoned ones run forever | Removed for **everyone**, checked at most once a minute whenever anyone uses a docker challenge, and every time an admin opens Docker Status |
 | Busy starts (many players at once) | Two players can get the same random port → "driver failed programming external connectivity" | Ports reserved in Redis first (atomic), plus up to 3 retries with fresh ports if Docker still says a port is taken |
+| Container that Docker fails to remove | Forgotten, keeps running | Kept in the database as "being removed" and tried again every minute until Docker confirms it is gone |
 | Double-click Start | Can create 2 containers | One request at a time per player; a second one gets "still running, try again" |
 | Instance died (OOM-killed, crashed, removed by hand) | CTFd still shows it as running; player must Stop, wait, Start | Detected when the player opens the challenge or presses Start; Start button comes back right away, no cooldown. Unreachable hosts are left alone |
 | Docker answers with an error | Unhandled crash (generic 500) | Read calls retried once; otherwise a clean "Could not start container: …" message |
@@ -118,7 +119,7 @@ If `ctf-chal-ports` only allows your own IP, add `--map <chal-public-ip>=<chal-p
 
 ## Tested
 
-255 end-to-end checks on CTFd 3.8.9 (`tests/`) (Users + Teams mode) against two fake Docker hosts, one plain HTTP and one TLS with client certs: host config, image filtering, start/stop/revert, stop cooldown, port ranges, limits, instances-per-player limit, solve cleanup, admin nuke, CSRF on start/stop/nuke, dead host, challenge delete, port-clash retry, parallel port reservation, global old-container cleanup, double-start lock, dead-instance detection, Docker API errors, per-host times, upgrading an existing database, popup images.
+291 end-to-end checks on CTFd 3.8.9 (`tests/`) (Users + Teams mode) against two fake Docker hosts, one plain HTTP and one TLS with client certs: host config, image filtering, start/stop/revert, stop cooldown, port ranges, limits, instances-per-player limit, failed removals and their retry, replace order, solve cleanup, admin nuke, CSRF on start/stop/nuke, dead host, challenge delete, port-clash retry, parallel port reservation, global old-container cleanup, double-start lock, dead-instance detection, Docker API errors, per-host times, upgrading an existing database, popup images.
 
 Firewall: 37 checks in a simulated challenge server (network namespaces with Docker's NAT rules), before vs after `apply`, re-apply, Docker inserting rules above ours, and `remove`.
 
