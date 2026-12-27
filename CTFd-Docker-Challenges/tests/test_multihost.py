@@ -10,6 +10,15 @@ import time
 import requests
 
 from CTFd.models import Challenges, Flags, db
+from CTFd.config import TestingConfig
+
+# TESTING_DATABASE_URL (read by CTFd) and TESTING_REDIS_URL: run the same tests on MariaDB and Redis
+if os.getenv("TESTING_REDIS_URL"):
+    TestingConfig.CACHE_TYPE = "redis"
+    TestingConfig.CACHE_REDIS_URL = os.environ["TESTING_REDIS_URL"]
+    import redis
+    redis.from_url(os.environ["TESTING_REDIS_URL"]).flushdb()       # left over from a run that was stopped
+
 from tests.helpers import create_ctfd, destroy_ctfd, gen_team, gen_user, login_as_user
 
 os.environ["NO_PROXY"] = "127.0.0.1,localhost"
@@ -516,6 +525,8 @@ def run_tracking():
         gen_user(app.db, name="lea", email="lea@x.com")
         lea = login_as_user(app, name="lea")
         A = "http://127.0.0.1:2401"
+        from CTFd.models import Users as _U
+        T_user = _U.query.filter_by(name="lea").one().id
         go = lambda i, **k: lea.post("/api/v1/container", json=dict(id=i, **k))
         mine = lambda: [d["challenge_id"] for d in lea.get("/api/v1/docker_status").get_json()["data"]]
         on_a = lambda: fake(2401)["containers"]
@@ -553,10 +564,97 @@ def run_tracking():
         requests.get(A + "/_slow", params={"call": "start", "s": 1.5})
         out = []
         th = threading.Thread(target=lambda: out.append(go(web))); th.start(); time.sleep(0.9)
+        db.session.rollback()                        # a new request, so it sees the row
         with app.app_context():
             dc.nuke_all()
         th.join(); db.session.commit()
         check(out[0].status_code == 500 and on_a() == [] and T.query.count() == 0, "Nuke All during a start: nothing is left behind")
+
+        # the old instance disappears while its replacement starts
+        for what, target, extra in (("Revert", web, {}), ("Replace", crypto, {"replace": web})):
+            dc.set_config(dc.MAX_INSTANCES_KEY, 1)
+            for h in (1, 2):
+                dc.get_host(h).revert_min = 0
+            db.session.commit()
+            for answer in (200, 500):
+                go(web)
+                old_id = T.query.one().id
+                def gone_meanwhile(d, p, method="GET", **k):
+                    r = real_request(d, p, method, **k)
+                    if p.endswith("/start"):
+                        def other_request():
+                            with app.app_context():
+                                dc.remove_many(T.query.filter_by(id=old_id).all(), 8)
+                        x = threading.Thread(target=other_request); x.start(); x.join()
+                        if answer == 500:
+                            raise dc.DockerError("read timed out")
+                    return r
+                dc.do_request = gone_meanwhile
+                try:
+                    r = go(target, **extra); code, body = r.status_code, r.get_data(as_text=True)
+                except Exception as e:
+                    code, body = type(e).__name__, ""
+                dc.do_request = real_request; db.session.rollback()
+                check(code == answer and (answer == 200 or "Could not start container" in body and "still running" not in body),
+                      "%s, old instance gone meanwhile, start %s: clean answer (%s)" % (what, "works" if answer == 200 else "fails", code))
+                check(mine() == ([target] if answer == 200 else []), "  the player sees what really runs")
+                dc.nuke_all()
+                for p in range(30000, 30511):        # the test hosts have few ports: don't leave them reserved
+                    cache.delete("docker_port_1_%d" % p); cache.delete("docker_port_2_%d" % p)
+        dc.set_config(dc.MAX_INSTANCES_KEY, 2)
+        check(all(e[2] == "true" for e in fake(2401)["log"] if e[0] == "delete"), "containers are removed together with their volumes")
+
+        # a slow Docker host: lost answers must not add up to more and more containers
+        def free_ports():
+            for p in range(30000, 30511):
+                cache.delete("docker_port_1_%d" % p); cache.delete("docker_port_2_%d" % p)
+        def lost_answer(d, p, method="GET", **k):
+            r = real_request(d, p, method, **k)
+            if p.endswith("/start"):
+                raise dc.DockerError("read timed out")
+            return r
+        for limit, most in ((1, 2), (3, 3)):
+            dc.set_config(dc.MAX_INSTANCES_KEY, limit); free_ports()
+            dc.do_request = lost_answer
+            codes = [go(web).status_code for _ in range(6)]
+            dc.do_request = real_request; db.session.rollback()
+            check(codes == [500] * most + [429] * (6 - most) and len(on_a()) == most, "limit %d, every answer lost: at most %d containers wait for removal %s" % (limit, most, codes))
+            check(go(crypto).status_code == 200, "  a challenge on another host still starts")
+            check(go(crypto, stop=True).status_code == 200, "  Stop still works")
+            due(); sweep()
+            check(go(web).status_code == 200 and len(on_a()) == 1, "  cleaned up: the player can start again")
+            r = go(web); check(r.status_code == 200 and len(on_a()) == 1, "  and revert")
+            dc.nuke_all()
+        # leftovers of crashed starts count too
+        for i in range(3):
+            db.session.add(T(user_id=str(T_user), challenge_id=web, challenge="x", host_id=1, instance_id="dead%d" % i, timestamp=int(time.time()), removing=2))
+        db.session.commit()
+        check(go(web).status_code == 429, "3 starts that crashed a moment ago: wait first")
+        T.query.delete(); db.session.commit()
+
+        # the player's lock: short, but renewed while the request runs
+        real_times = dc.LOCK_TTL, dc.LOCK_RENEW
+        check(dc.LOCK_TTL <= 30 and dc.LOCK_RENEW * 2 < dc.LOCK_TTL, "a crashed worker blocks a player for 30 s at most")
+        dc.LOCK_TTL, dc.LOCK_RENEW = 2, 0.4
+        key = "docker_owner_lock_user_%s" % T_user
+        requests.get(A + "/_slow", params={"call": "start", "s": 5})
+        out = []
+        th = threading.Thread(target=lambda: out.append(go(web))); th.start(); time.sleep(4)
+        check(th.is_alive() and go(web).status_code == 429, "request takes longer than the lock lives: still locked")
+        th.join(); db.session.commit()
+        check(out[0].status_code == 200 and cache.get(key) is None, "  released when it is done")
+        cache.set(key, "crashed worker", timeout=dc.LOCK_TTL)
+        check(go(web, stop=True).status_code == 429, "lock left by a crashed worker: blocked at first")
+        time.sleep(2.5)
+        ran_out = cache.get(key) is None
+        cache.delete(key)                            # unlike Redis, the in-memory cache keeps a key that ran out
+        check(ran_out and go(web, stop=True).status_code == 200, "  free again once it ran out")
+        with dc.player_lock(T_user) as ok:
+            cache.set(key, "newer request", timeout=5); time.sleep(1)
+            check(ok and cache.get(key) == "newer request", "never renews a lock that a newer request holds")
+        check(cache.get(key) == "newer request", "  or releases it")
+        cache.delete(key); dc.LOCK_TTL, dc.LOCK_RENEW = real_times
+        dc.set_config(dc.MAX_INSTANCES_KEY, 2); free_ports()
 
         # bug 2: host deleted while a container on it can't be removed
         go(web)
@@ -587,6 +685,176 @@ def run_tracking():
         check(len(asked) == 50 and getattr(t, "tries", 0) == 2 and t.retry_at > time.time() + 90, "then they are tried again, and wait longer")
         dc.delete_container = real_delete
         due(); sweep(); check(T.query.count() == 0, "Docker works again: all are cleaned up")
+    destroy_ctfd(app)
+
+
+def run_same_time():
+    print("\n== TWO REQUESTS AT THE SAME TIME (third review) ==")
+    import threading
+    app = create_ctfd(enable_plugins=True, user_mode="teams")
+    with app.app_context():
+        admin, (web, crypto) = setup_hosts_and_chals(app, limit=1)
+        from CTFd.cache import cache
+        from CTFd.models import Solves, Teams, Users
+        from CTFd.plugins import docker_challenges as dc
+        T = dc.DockerChallengeTracker
+        for i in (1, 2):
+            dc.get_host(i).cooldown_sec = 0
+            dc.get_host(i).revert_min = 0
+        db.session.commit()
+        for n in ("kai", "mio"):
+            gen_user(app.db, name=n, email=n + "@x.com")
+        team = gen_team(app.db, name="pair", email="pair@x.com", member_count=0)
+        uid, mate, tid = Users.query.filter_by(name="kai").one().id, Users.query.filter_by(name="mio").one().id, team.id
+        for u in (uid, mate):
+            Users.query.filter_by(id=u).update({"team_id": tid})
+        db.session.commit()
+        one, two = login_as_user(app, name="kai"), login_as_user(app, name="kai")     # two tabs
+        go = lambda c, i, **k: c.post("/api/v1/container", json=dict(id=i, **k))
+        def mine():
+            db.session.rollback()
+            return sorted(t.challenge_id for t in T.query.filter_by(removing=0).all())
+        def meanwhile(f):
+            def run():
+                with app.app_context():
+                    f(); db.session.remove()
+            t = threading.Thread(target=run); t.start(); t.join()
+        def clean():
+            db.session.rollback(); dc.nuke_all(); Solves.query.delete(); db.session.commit()
+            for p in range(30000, 30511):
+                cache.delete("docker_port_1_%d" % p); cache.delete("docker_port_2_%d" % p)
+
+        # 1: tab two has read the database, then tab one starts an instance, then tab two gets the lock
+        real_lock, out = dc.player_lock, []
+        def late_lock(user_id):
+            dc.player_lock = real_lock
+            meanwhile(lambda: out.append(go(one, web).status_code))
+            return real_lock(user_id)
+        dc.player_lock = late_lock
+        r = go(two, crypto)
+        check(out == [200] and r.status_code == 403 and mine() == [web], "limit 1, Start in two tabs: only one runs (%s, %s)" % (out, r.status_code))
+        clean()
+
+        # 2: rows that another request removes while we go through them
+        def two_rows(expires):
+            clean()
+            for i, c in enumerate((web, crypto)):
+                db.session.add(T(user_id=str(uid), challenge_id=c, challenge="x", host_id=1, instance_id="g%d" % i, ports="1", timestamp=1, revert_time=1, expires=expires, removing=0))
+            db.session.commit()
+        real_delete, real_alive = dc.delete_container, dc.container_alive
+        def others_go(host, i, timeout=10):
+            meanwhile(lambda: (T.query.filter(T.instance_id != i).delete(), db.session.commit()))
+            return True
+        def ask(f):
+            try:
+                return f().status_code
+            except Exception as e:
+                return type(e).__name__
+        dc.delete_container = others_go
+        two_rows(2000000000)
+        got = ask(lambda: one.get("/api/v1/docker_status"))
+        check(got == 200 and mine() == [], "two dead instances, one removed meanwhile: clean answer (%s)" % got)
+        two_rows(2); cache.set("docker_sweep_lock", 1, timeout=60); dc.container_alive = lambda h, i: True
+        got = ask(lambda: go(one, web, stop=True))
+        check(got == 403 and mine() == [], "two expired instances, one removed meanwhile: clean answer (%s)" % got)
+        dc.delete_container, dc.container_alive = real_delete, real_alive
+
+        # 3: Redis fails right after the lock was taken
+        backend = cache.cache
+        client = getattr(backend, "_write_client", None)
+        if client is not None:
+            real_expire = client.expire
+            def broken(*a, **k):
+                raise ConnectionError("Redis is gone for a moment")
+            client.expire = broken
+            try:
+                dc.take_lock("test_lock", "me", 30) if hasattr(dc, "take_lock") else cache.add("test_lock", "me", timeout=30)
+            except ConnectionError:
+                pass
+            client.expire = real_expire
+            prefix = backend.key_prefix() if callable(backend.key_prefix) else backend.key_prefix
+            check(0 < client.ttl((prefix or "") + "test_lock") <= 30, "the lock always has an end")
+            check(not dc.take_lock("test_lock", "other", 30) if hasattr(dc, "take_lock") else False, "  and nobody else gets it before")
+            cache.delete("test_lock")
+
+        # 4: a teammate solves the challenge just before the new instance is in the database
+        real_reserve = dc.reserve_ports
+        def solve_now(*a, **k):
+            dc.reserve_ports = real_reserve
+            def solve():
+                db.session.add(Solves(user_id=mate, team_id=tid, challenge_id=web, ip="1.1.1.1", provided="x")); db.session.commit()
+                dc.remove_many(T.query.filter_by(challenge_id=web, team_id=str(tid)).all(), 8)
+            meanwhile(solve)
+            return real_reserve(*a, **k)
+        for what, before, extra, left in (("Start", None, {}, []), ("Revert", web, {}, []), ("Replace", crypto, {"replace": crypto}, [crypto])):
+            clean()
+            if before:
+                go(one, before)
+            dc.reserve_ports = solve_now
+            r = go(one, web, **extra)
+            check(r.status_code == 403 and "was solved while" in r.get_data(as_text=True) and mine() == left,
+                  "%s while a teammate solves: the new instance goes%s (%s)" % (what, ", the other challenge keeps running" if left else "", r.status_code))
+            check(fake(2401)["containers"] == [], "  nothing left on the server")
+        check(go(one, crypto, stop=True).status_code == 200 and go(one, web).status_code == 200 and mine() == [web], "a challenge that was solved before can still be started")
+        clean()
+
+        # fourth review, 1: Redis fails while the sweep or a port is locked
+        if client is not None:
+            ttl = lambda k: client.ttl((prefix or "") + k)
+            for what, key, call in (("sweep", "docker_sweep_lock", dc.sweep_stale),
+                                    ("port", "docker_port_1_30000", lambda: dc.reserve_ports(dc.get_host(1), 1, set(range(30001, 30011))))):
+                cache.delete(key); client.expire = broken
+                try:
+                    call()
+                except ConnectionError:
+                    pass
+                client.expire = real_expire
+                check(0 < ttl(key) <= 120, "Redis fails: the %s lock still has an end (%s)" % (what, ttl(key)))
+                cache.delete(key)
+
+        # fourth review, 3: a player starts an instance while the admin deletes its host
+        Challenges.query.filter_by(id=web).one().docker_host_id = 2; db.session.commit()
+        real_many = dc.remove_many
+        def add_row(name):
+            db.session.add(T(user_id=str(uid), challenge_id=web, challenge="x", host_id=1, instance_id=name, ports="1", timestamp=int(time.time()), revert_time=1, removing=dc.STARTING)); db.session.commit()
+        def start_meanwhile(entries, timeout):
+            dc.remove_many = real_many
+            result = real_many(entries, timeout)
+            meanwhile(lambda: add_row("new"))
+            return result
+        drop = lambda a: admin.post("/admin/docker_config?id=1", data={"nonce": nonce(admin), "action": a})
+        for had in (0, 1):
+            clean()
+            if had:
+                add_row("gone"); T.query.update({"removing": 0}); db.session.commit()
+            dc.remove_many = start_meanwhile
+            r = drop("delete"); db.session.rollback()
+            check(r.status_code == 200 and "Host not deleted" in r.get_data(as_text=True) and dc.get_host(1) is not None and [t.instance_id for t in T.query.all()] == ["new"],
+                  "host deleted while an instance starts (%d before): refused, the new one is still known" % had)
+            if dc.get_host(1) is None:
+                break
+        dc.remove_many = real_many
+        if dc.get_host(1) is not None:
+            check(drop("delete_anyway").status_code == 302 and T.query.count() == 0, "  \"Delete anyway\" still works")
+
+        # fourth review, 2: a challenge is deleted while another request removes one of its instances
+        T.query.delete(); db.session.commit()
+        for i in range(2):
+            db.session.add(T(user_id=str(uid), challenge_id=crypto, challenge="x", host_id=2, instance_id="d%d" % i, ports="1", timestamp=1, revert_time=1, removing=0))
+        db.session.commit()
+        def others_go_once(host, i, timeout=10):
+            if i == "d0":
+                meanwhile(lambda: (T.query.filter_by(instance_id="d1").delete(), db.session.commit()))
+            return True
+        dc.delete_container = others_go_once
+        got = ask(lambda: admin.delete("/api/v1/challenges/%d" % crypto, json={})); db.session.rollback()
+        dc.delete_container = real_delete
+        check(got == 200 and Challenges.query.filter_by(id=crypto).count() == 0 and T.query.count() == 0, "challenge deleted while one of its instances disappears: works (%s)" % got)
+
+        # 5: the picture in the popup fits the message
+        js = open(os.path.join(os.path.dirname(dc.__file__), "assets", "view.js"), encoding="utf-8").read()
+        f = js[js.index("function docker_meme_for"):]
+        check(f.index('"could not start"') < f.index('"still running"'), "failed start: error picture, also if it says what is still running")
     destroy_ctfd(app)
 
 
@@ -869,8 +1137,10 @@ def run_time_settings():
         admin.post("/api/v1/nuke", json={"all": True})
 
         # 9. UPGRADE: a database from before this version (no new columns) is fixed on startup
+        db.session.rollback()                        # MariaDB can't change a table that a session still reads
         with db.engine.begin() as conn:
-            conn.execute(text("DROP INDEX IF EXISTS ix_docker_host_tracker_expires"))
+            if db.engine.dialect.name == "sqlite":       # MariaDB drops the index with the column
+                conn.execute(text("DROP INDEX IF EXISTS ix_docker_host_tracker_expires"))
             conn.execute(text("ALTER TABLE docker_host_tracker DROP COLUMN expires"))
             conn.execute(text("ALTER TABLE docker_host_tracker DROP COLUMN removing"))
             conn.execute(text("ALTER TABLE docker_host_tracker DROP COLUMN tries"))
@@ -947,6 +1217,7 @@ if __name__ == "__main__":
     run_limit()
     run_removal()
     run_tracking()
+    run_same_time()
     run_robustness()
     run_dead_instances()
     run_time_settings()

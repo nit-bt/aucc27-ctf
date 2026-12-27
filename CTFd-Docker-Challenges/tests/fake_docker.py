@@ -84,7 +84,7 @@ def delete(ref):
         return jsonify({"message": "driver failed to remove root filesystem"}), 500
     for cid, c in list(CONTAINERS.items()):
         if cid == ref or c["name"] == ref:
-            del CONTAINERS[cid]; LOG.append(("delete", c["name"]))
+            del CONTAINERS[cid]; LOG.append(("delete", c["name"], request.args.get("v")))
             l = LISTENERS.pop(cid, None)
             if l:
                 try: l.shutdown(socket.SHUT_RDWR)

@@ -232,10 +232,12 @@ function docker_memes() {
 
 function docker_meme_for(message) {
     var m = String(message || "").toLowerCase();
+    if (m.indexOf("could not start") !== -1) return "error";      // may also say what is still running
+    if (m.indexOf("was solved while") !== -1) return "solved";
     if (m.indexOf("please wait") !== -1) return "cooldown";
     if (m.indexOf("please stop one first") !== -1) return "one-at-a-time";
     if (m.indexOf("revert unlocks") !== -1) return "revert-wait";
-    if (m.indexOf("still running") !== -1) return "busy";
+    if (m.indexOf("still running") !== -1 || m.indexOf("still cleaning up") !== -1) return "busy";
     return "error";
 }
 

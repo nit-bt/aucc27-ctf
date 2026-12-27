@@ -19,10 +19,12 @@ import os
 import random
 import re
 import tempfile
+import threading
 import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -75,7 +77,10 @@ NUKE_TIMEOUT = 8          # per container when an admin removes everything (done
 NUKE_PARALLEL = 16
 DEFAULT_MAX_INSTANCES = 3 # instances one player may run at the same time
 MAX_INSTANCES_KEY = "docker_max_instances"   # CTFd config key, set on the Docker Config page
-OWNER_LOCK = 300          # a player's request can't take longer than this, even with a very slow Docker host
+START_MAX = 300           # a player's request can't take longer than this, even with a very slow Docker host
+LOCK_TTL = 30             # a player's lock ends this long after CTFd stopped renewing it (crashed worker)
+LOCK_RENEW = 10           # it is renewed this often while the request runs
+MIN_PENDING = 2           # removals a player may have waiting per host before Start is refused (or the limit, if higher)
 STARTING, REMOVING = 2, 1  # values of DockerChallengeTracker.removing; 0 = running
 ALIVE_TIMEOUT = 3         # Docker API timeout when checking a player's container is still running
 
@@ -147,7 +152,7 @@ class DockerChallengeTracker(db.Model):
     challenge = db.Column(db.String(256))
     # REMOVING = the player is done with it, but Docker did not confirm the removal yet. Retried by the sweep.
     # STARTING = written before Docker is asked to create it, so it is known even if the answer never comes.
-    # Both are hidden from players and don't count for the limit.
+    # Both are hidden from players and don't count for the limit, but too many of them block Start (see too_many_pending).
     removing = db.Column(db.Integer, default=0)
     tries = db.Column(db.Integer, default=0)          # removals that failed
     retry_at = db.Column(db.Integer)                  # don't try again before this time
@@ -285,7 +290,7 @@ PORT_CLASH_HINTS = ("port is already allocated", "address already in use", "exte
 def reserve_ports(docker, count, exclude):
     """Pick `count` free ports and reserve them in the shared cache.
 
-    cache.add is atomic (Redis SETNX), so two starts running at the same time
+    take_lock is atomic (one step in Redis), so two starts running at the same time
     on any worker can never be handed the same port.
     """
     used = get_unavailable_ports(docker) | exclude
@@ -294,7 +299,7 @@ def reserve_ports(docker, count, exclude):
     random.shuffle(free)
     chosen = []
     for p in free:
-        if cache.add("docker_port_%s_%s" % (docker.id, p), 1, timeout=PORT_HOLD):
+        if take_lock("docker_port_%s_%s" % (docker.id, p), 1, PORT_HOLD):
             chosen.append(p)
             if len(chosen) == count:
                 return chosen
@@ -302,7 +307,7 @@ def reserve_ports(docker, count, exclude):
 
 
 def create_container(docker, image, owner, fields):
-    """Create and start a container, and keep its tracker row in step. Raises DockerError.
+    """Create and start a container, and keep its tracker row in step. Returns the row id or raises DockerError.
 
     owner: player + challenge, only used for the name.
     fields: columns of the tracker row.
@@ -361,7 +366,7 @@ def create_container(docker, image, owner, fields):
                 {"removing": 0, "instance_id": cid}, synchronize_session=False)
             db.session.commit()
             if live:
-                return
+                return row_id
             # Meanwhile an admin removed everything, or a teammate solved it
             if delete_container(docker, name):
                 forget(row_id)
@@ -392,11 +397,11 @@ def remove_later(row_id, fields):
 
 
 def delete_container(docker, instance_id, timeout=API_TIMEOUT):
-    """Force-remove a container. True only when Docker confirms that it is gone."""
+    """Force-remove a container and its anonymous volumes. True only when Docker confirms that it is gone."""
     try:
         r = do_request(
             docker,
-            "/containers/%s?force=true" % instance_id,
+            "/containers/%s?force=true&v=true" % instance_id,
             method="DELETE",
             headers={"Content-Type": "application/json"},
             timeout=timeout,
@@ -429,7 +434,7 @@ def remove_many(entries, timeout):
         if t.host_id not in hosts:
             hosts[t.host_id] = get_host(t.host_id)
         # Still starting: "not found" would prove nothing. Only mark it, the request that starts it cleans up.
-        busy = t.removing == STARTING and (t.timestamp or 0) > now - OWNER_LOCK
+        busy = t.removing == STARTING and (t.timestamp or 0) > now - START_MAX
         jobs.append((t.id, t.tries or 0, busy, hosts[t.host_id], t.instance_id))
 
     def kill(job):
@@ -477,7 +482,7 @@ def sweep_stale(force=False):
     Containers that were never tried go first, then the ones that waited longest, so a few that
     can't be removed never block the rest. force: don't wait for retry_at.
     """
-    if not force and not cache.add("docker_sweep_lock", 1, timeout=SWEEP_EVERY):
+    if not force and not take_lock("docker_sweep_lock", 1, SWEEP_EVERY):
         return 0
     now = unix_time(datetime.utcnow())
     T = DockerChallengeTracker
@@ -485,7 +490,7 @@ def sweep_stale(force=False):
     again = T.removing == REMOVING
     if not force:
         again = db.and_(again, db.or_(T.retry_at.is_(None), T.retry_at <= now))
-    crashed = db.and_(T.removing == STARTING, T.timestamp <= now - OWNER_LOCK)     # CTFd stopped during the start
+    crashed = db.and_(T.removing == STARTING, T.timestamp <= now - START_MAX)     # CTFd stopped during the start
     due = db.or_(over, again, crashed)
     host_ids = [h for (h,) in db.session.query(T.host_id).filter(due).distinct()]
     if not host_ids:
@@ -520,6 +525,17 @@ def container_alive(docker, instance_id):
     return bool(state.get("Running") or state.get("Paused"))
 
 
+def still_there(query):
+    """The rows of a query, one at a time, each looked up again just before its turn.
+
+    Removing one saves to the database, and meanwhile another request may have removed the next one.
+    """
+    for row_id in [t.id for t in query.all()]:
+        t = DockerChallengeTracker.query.filter_by(id=row_id).first()
+        if t is not None:
+            yield t
+
+
 def prune_dead(user_id):
     """Forget this player's containers that are no longer running.
 
@@ -528,7 +544,7 @@ def prune_dead(user_id):
     """
     removed = 0
     unreachable = set()
-    for t in owned_by(user_id).all():
+    for t in still_there(owned_by(user_id)):
         host = get_host(t.host_id)
         if host is None or t.host_id in unreachable:
             continue
@@ -563,19 +579,91 @@ def owned_by(user_id):
     return T.query.filter(T.user_id == str(user_id), db.or_(T.removing.is_(None), T.removing == 0))
 
 
-def release_lock(key, mine):
-    """Delete the lock only if it is still ours. One step in Redis, so nobody can take it in between."""
+def is_solved(chal_id, user, team):
+    """Solved by this player, or in Teams mode by their team."""
+    who = {"team_id": team.id} if team is not None else {"user_id": user.id}
+    return Solves.query.filter_by(challenge_id=chal_id, **who).first() is not None
+
+
+def too_many_pending(user_id, host_id):
+    """True if this player has too many containers on this host that may still run but are not confirmed as removed.
+
+    They don't count for the limit, so without this a player could pile up containers on a host that is
+    too slow to answer. Per host: a host that is down must not block challenges on the others.
+    Only call this while holding the player's lock: a row that is still "starting" is then a leftover of a crash.
+    """
+    T = DockerChallengeTracker
+    waiting = T.query.filter(T.user_id == str(user_id), T.host_id == host_id, T.removing.in_((REMOVING, STARTING))).count()
+    return waiting >= max(MIN_PENDING, max_instances())
+
+
+def _if_ours(backend, key, mine, ttl):
+    """If the lock is still ours: delete it (ttl None) or let it live ttl more seconds. False = not ours.
+
+    One step in Redis, so nobody can take it in between. Needs no app context, so a thread can call it.
+    """
+    client = getattr(backend, "_write_client", None)
+    if client is None:                          # no Redis (tests, single process)
+        if backend.get(key) != mine:
+            return False
+        if ttl is None:
+            backend.delete(key)
+        else:
+            backend.set(key, mine, timeout=ttl)
+        return True
+    prefix = backend.key_prefix() if callable(backend.key_prefix) else backend.key_prefix
+    then = "redis.call('del', KEYS[1])" if ttl is None else "redis.call('expire', KEYS[1], ARGV[2])"
+    return bool(client.eval(
+        "if redis.call('get', KEYS[1]) == ARGV[1] then return %s end return 0" % then,
+        1, (prefix or "") + key, backend.serializer.dumps(mine), ttl or 0,
+    ))
+
+
+def take_lock(key, mine, ttl):
+    """Take the lock if it is free. One step in Redis: cache.add sets the end of the lock in a second
+    step, and if that one fails the lock stays forever."""
     backend = cache.cache
     client = getattr(backend, "_write_client", None)
     if client is None:                          # no Redis (tests, single process)
-        if cache.get(key) == mine:
-            cache.delete(key)
-        return
+        return cache.add(key, mine, timeout=ttl)
     prefix = backend.key_prefix() if callable(backend.key_prefix) else backend.key_prefix
-    client.eval(
-        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0",
-        1, (prefix or "") + key, backend.serializer.dumps(mine),
-    )
+    return bool(client.set((prefix or "") + key, backend.serializer.dumps(mine), nx=True, ex=ttl))
+
+
+def release_lock(key, mine):
+    """Delete the lock only if it is still ours."""
+    _if_ours(cache.cache, key, mine, None)
+
+
+@contextmanager
+def player_lock(user_id):
+    """One start/stop/revert at a time per player. Yields False if another request holds the lock.
+
+    The lock is short and renewed while the request runs. If the worker crashes, nobody renews it and
+    the player can go on after LOCK_TTL seconds.
+    """
+    key, mine = "docker_owner_lock_user_%s" % user_id, uuid.uuid4().hex
+    if not take_lock(key, mine, LOCK_TTL):
+        yield False
+        return
+    backend, done, give_up = cache.cache, threading.Event(), time.monotonic() + START_MAX
+
+    def renew():
+        while not done.wait(LOCK_RENEW) and time.monotonic() < give_up:
+            try:
+                if not _if_ours(backend, key, mine, LOCK_TTL):
+                    return
+            except Exception:                   # Redis hiccup: there is time for another try
+                traceback.print_exc()
+
+    renewer = threading.Thread(target=renew, daemon=True)      # a greenlet with gunicorn's gevent workers
+    try:
+        renewer.start()
+        yield True
+    finally:
+        done.set()
+        renewer.join(1)
+        release_lock(key, mine)                 # never release a lock that a newer request holds
 
 
 def max_instances():
@@ -620,13 +708,18 @@ def define_docker_admin(app):
                     on_host = DockerChallengeTracker.query.filter_by(host_id=current.id)
                     if action == "delete":
                         stuck = remove_many(on_host.all(), NUKE_TIMEOUT)[1]
+                        db.session.rollback()    # look again: a player may have started one meanwhile
+                        stuck = stuck or on_host.count()
                     if stuck:
                         errors.append(
                             "Host not deleted: %d container(s) on it could not be removed. Try again when the server answers. "
                             "Only if the server is gone for good, use \"Delete anyway\"." % stuck
                         )
                     else:
-                        on_host.delete(synchronize_session=False)
+                        # Without "anyway" there are no rows left. Should one appear this very moment, it stays
+                        # and Docker Status shows it as "deleted host".
+                        if action == "delete_anyway":
+                            on_host.delete(synchronize_session=False)
                         db.session.delete(current)
                         db.session.commit()
                         return redirect(url_for("admin_docker_config.docker_config"))
@@ -780,8 +873,8 @@ class DockerChallengeType(BaseChallenge):
 
     @classmethod
     def delete(cls, challenge):
-        for t in DockerChallengeTracker.query.filter_by(challenge_id=challenge.id).all():
-            remove_tracked(t)
+        # All at once: one by one, a row that another request removes meanwhile would stop this halfway
+        remove_many(DockerChallengeTracker.query.filter_by(challenge_id=challenge.id).all(), NUKE_TIMEOUT)
         Fails.query.filter_by(challenge_id=challenge.id).delete()
         Solves.query.filter_by(challenge_id=challenge.id).delete()
         Flags.query.filter_by(challenge_id=challenge.id).delete()
@@ -839,13 +932,13 @@ class ContainerAPI(Resource):
                 return abort(403, "You need a team first")
 
         # One start/stop/revert at a time per player: stops double-clicks from going over the limit.
-        lock_key, mine = "docker_owner_lock_user_%s" % user.id, uuid.uuid4().hex
-        if not cache.add(lock_key, mine, timeout=OWNER_LOCK):
-            return abort(429, "Your previous request is still running, try again in a few seconds.")
-        try:
+        with player_lock(user.id) as locked:
+            if not locked:
+                return abort(429, "Your previous request is still running, try again in a few seconds.")
+            # MariaDB shows a request the database as it was at its first read, and that was before the lock.
+            # Start over, or an instance that the previous request just started is not counted.
+            db.session.rollback()
             return self._handle(chal, docker, user, team)
-        finally:
-            release_lock(lock_key, mine)         # never release a lock that a newer request holds
 
     def _handle(self, chal, docker, user, team):
         sweep_stale()
@@ -853,7 +946,7 @@ class ContainerAPI(Resource):
         now = unix_time(datetime.utcnow())
 
         # Remove this player's expired containers
-        for t in owned_by(user.id).all():
+        for t in still_there(owned_by(user.id)):
             if t.expires is not None and now >= int(t.expires):
                 remove_tracked(t)
 
@@ -883,6 +976,9 @@ class ContainerAPI(Resource):
             if ready_at and int(ready_at) > now:
                 return abort(403, "Please wait %d seconds before starting a new container." % (int(ready_at) - now))
 
+        if too_many_pending(user.id, docker.id):
+            return abort(429, "The challenge server is slow and still cleaning up your last instances. Try again in a minute or two.")
+
         limit, other = max_instances(), None
         others = owned_by(user.id).order_by(DockerChallengeTracker.timestamp).all()
         if check is None and len(others) >= limit:
@@ -903,8 +999,19 @@ class ContainerAPI(Resource):
                                % (len(others), "" if len(others) == 1 else "s", names, limit),
                 }, 403
 
+        solved_before = is_solved(chal.id, user, team)
+        chal_id = chal.id
+
+        def solved_meanwhile():
+            # A teammate's solve removes the team's instances, but can't see one that is not in the database yet
+            return not solved_before and is_solved(chal_id, user, team)
+
+        solved_msg = "This challenge was solved while your instance was starting, so it is not needed anymore."
+
         # Start the new one first. Whatever goes wrong, the player keeps what is running.
         old = check or other
+        if old is not None:                      # copied now: the row can be gone once the new one runs
+            old_id, old_name, old_host_id, old_chal_id = old.id, old.challenge, old.host_id, old.challenge_id
         fields = dict(
             team_id=str(team.id) if team is not None else None,
             user_id=str(user.id),
@@ -921,18 +1028,30 @@ class ContainerAPI(Resource):
             allowed = get_repositories(docker, tags=True, repos=docker.repositories)
             if chal.docker_image not in allowed:
                 return abort(403, "Image for this challenge is not available. Tell an admin.")
-            create_container(docker, chal.docker_image, "%s/%s" % (user.id, chal.id), fields)
+            new_id = create_container(docker, chal.docker_image, "%s/%s" % (user.id, chal.id), fields)
         except DockerError as e:
+            if solved_meanwhile():
+                return abort(403, solved_msg)
             traceback.print_exc()
-            hint = " Nothing was stopped, %s is still running." % escape(old.challenge) if old is not None else ""
+            hint = ""
+            if old is not None and owned_by(user.id).filter_by(id=old_id).first() is not None:
+                hint = " Nothing was stopped, %s is still running." % escape(old_name)
             return abort(500, "Could not start container: %s%s" % (e, hint))
 
+        if solved_meanwhile():
+            # The new one is not needed. On a revert the old one isn't either; on a replace the other challenge keeps running.
+            ids = [new_id] + ([old_id] if check is not None else [])
+            remove_many(DockerChallengeTracker.query.filter(DockerChallengeTracker.id.in_(ids)).all(), API_TIMEOUT)
+            return abort(403, solved_msg)
+
         if old is not None:
-            other_host, other_chal_id = get_host(old.host_id), old.challenge_id
-            remove_tracked(old)
+            other_host = get_host(old_host_id)
+            old_row = DockerChallengeTracker.query.filter_by(id=old_id).first()
+            if old_row is not None:              # else: a teammate's solve, Nuke All or the sweep was faster
+                remove_tracked(old_row)
             if other is not None and other_host is not None and other_host.cooldown_seconds:
                 # stopped like the Stop button would: same cooldown on that challenge
-                other_key = "docker_cooldown_user_%s_%s" % (user.id, other_chal_id)
+                other_key = "docker_cooldown_user_%s_%s" % (user.id, old_chal_id)
                 cache.set(other_key, now + other_host.cooldown_seconds, timeout=other_host.cooldown_seconds)
         return {"success": True}
 
